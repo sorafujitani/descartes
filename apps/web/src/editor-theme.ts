@@ -2,6 +2,9 @@ import { EditorView } from "@codemirror/view";
 import { HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 
+/** Blink cycles (1.2 s each) after the last edit or caret move; then the caret stays visible. */
+export const CARET_BLINKS = 8;
+
 export const proseHighlight = HighlightStyle.define([
   { tag: tags.heading1, fontSize: "1.8em", fontWeight: "700", color: "var(--color-text)" },
   { tag: tags.heading2, fontSize: "1.45em", fontWeight: "650", color: "var(--color-text)" },
@@ -45,6 +48,10 @@ export const noteTheme = EditorView.theme(
     ".cm-content": { padding: "0.5rem 0 1rem", minHeight: "16rem", overflowWrap: "anywhere" },
     ".cm-line": { padding: "2px 0" },
     ".cm-cursor": { borderLeftColor: "var(--color-text)", transform: "scaleY(0.8)" },
+    // Stop repainting the idle editor after the last blink.
+    "&.cm-focused > .cm-scroller > .cm-cursorLayer": {
+      animationIterationCount: String(CARET_BLINKS),
+    },
     // Selection is translucent and drawn behind the text, so selected text stays readable. The
     // focused selector matches CodeMirror's own (more specific) one, which otherwise wins with an
     // opaque light-theme lavender.

@@ -11,7 +11,8 @@ struct NoteWindow: View {
     VStack(spacing: 0) {
       ZStack {
         Text(book.title.isEmpty ? "新規ノート" : book.title)
-          .lineLimit(1).truncationMode(.tail).padding(.horizontal, 110)
+          // Wide enough for the toolbar on the right, so a narrow window never overlaps the title.
+          .lineLimit(1).truncationMode(.tail).padding(.horizontal, 140)
           .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         HStack(spacing: 8) {
           Spacer()
@@ -82,10 +83,13 @@ struct NoteWindow: View {
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let book = Notebook(demo: CommandLine.arguments.contains("--demo"))
   var window: NSWindow!
+  /// A small note window by default: quick to open and to keep beside other apps. A smaller
+  /// window also costs less memory and GPU work for the translucent background and the editor.
+  static let launchSize = NSSize(width: 520, height: 600)
   func applicationDidFinishLaunching(_ notification: Notification) {
     buildMenus()
     window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 990, height: 800),
+      contentRect: NSRect(origin: .zero, size: Self.launchSize),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false
     )
@@ -96,10 +100,12 @@ struct NoteWindow: View {
     window.isOpaque = false
     window.backgroundColor = .clear
     window.appearance = NSAppearance(named: .darkAqua)
-    window.minSize = NSSize(width: 420, height: 300)
+    window.minSize = NSSize(width: 420, height: 260)
     window.isReleasedWhenClosed = false
     window.center()
-    window.setFrameAutosaveName(book.demo ? "DescartesDemo" : "DescartesNotebook")
+    // A new name, so a frame saved by older versions (often nearly full screen) is not restored;
+    // after this, the window opens at the size and place where it was last closed.
+    window.setFrameAutosaveName(book.demo ? "DescartesDemoWindow" : "DescartesWindow")
     window.contentView = NSHostingView(
       rootView: NoteWindow(book: book, showActions: { [weak self] in self?.showActions() }))
     window.delegate = self
@@ -124,6 +130,17 @@ struct NoteWindow: View {
   @objc func zoomIn() { book.zoom = min(20, book.zoom + 1) }
   @objc func zoomOut() { book.zoom = max(5, book.zoom - 1) }
   @objc func actualSize() { book.zoom = 10 }
+  /// Returns the window to the small default size, keeping its top-left corner in place.
+  @objc func compactWindow() {
+    guard let window else { return }
+    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: Self.launchSize))
+    frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+    if let visible = window.screen?.visibleFrame {
+      frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+      frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+    }
+    window.setFrame(frame, display: true, animate: true)
+  }
 
   @objc func showActions() {
     guard let view = window?.contentView, window.attachedSheet == nil,
@@ -243,6 +260,11 @@ struct NoteWindow: View {
         item.allowsKeyEquivalentWhenHidden = true
       }
     }
+    view.addItem(.separator())
+    let compact = view.addItem(
+      withTitle: "ウィンドウを標準の大きさに戻す", action: #selector(compactWindow), keyEquivalent: "0")
+    compact.keyEquivalentModifierMask = [.command, .option]
+    compact.target = self
     let help = submenu("Help")
     help.addItem(withTitle: "操作とショートカット…", action: #selector(showActions), keyEquivalent: "k")
       .target = self
