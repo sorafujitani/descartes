@@ -45,8 +45,13 @@ import {
   redo,
   undo,
 } from "@codemirror/commands";
-import { deleteMarkupBackward, markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import { deleteMarkupBackward, markdownLanguage } from "@codemirror/lang-markdown";
+import {
+  HighlightStyle,
+  LanguageSupport,
+  syntaxHighlighting,
+  syntaxTree,
+} from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 
 export type NoteViewHandle = {
@@ -77,6 +82,9 @@ export const assetSource = Facet.define<(name: string) => string, (name: string)
   combine: (values) => values[0] ?? ((name) => "/api/assets/" + name),
 });
 const externalChange = Annotation.define<boolean>();
+const markdownSupport = new LanguageSupport(markdownLanguage);
+/** Blink cycles (1.2 s each) after the last edit or caret move; then the caret stays lit. */
+export const CARET_BLINKS = 8;
 const persistTask = Annotation.define<boolean>();
 
 class TaskCheckbox extends WidgetType {
@@ -580,6 +588,12 @@ const noteTheme = EditorView.theme(
     ".cm-content": { padding: "0.5rem 0 1rem", minHeight: "16rem", overflowWrap: "anywhere" },
     ".cm-line": { padding: "2px 0" },
     ".cm-cursor": { borderLeftColor: "var(--color-text)", transform: "scaleY(0.8)" },
+    // The caret blinks for a while after each edit or caret move, then stays lit. A caret that
+    // blinks forever repaints the page twice a second: in the Mac app that kept three processes
+    // busy (about 5% CPU) and the WebKit GPU process at about 120 MB instead of about 10 MB.
+    "&.cm-focused > .cm-scroller > .cm-cursorLayer": {
+      animationIterationCount: String(CARET_BLINKS),
+    },
     // Selection is translucent and drawn behind the text, so selected text stays readable. The
     // focused selector matches CodeMirror's own (more specific) one, which otherwise wins with an
     // opaque light-theme lavender.
@@ -840,13 +854,10 @@ export const NoteView = forwardRef<
             { key: "Mod-Alt-[", run: (view) => runCommand(view, "heading-prev") },
             { key: "Mod-Alt-]", run: (view) => runCommand(view, "heading-next") },
           ]),
-          markdown({
-            base: markdownLanguage,
-            addKeymap: false,
-            completeHTMLTags: false,
-            // Our pasteLink (shared with the Mac app) puts the caret after the link instead.
-            pasteURLAsLink: false,
-          }),
+          // The GFM Markdown language alone. `markdown()` would also bundle the HTML, CSS and
+          // JavaScript parsers and autocompletion (about a fifth of the editor) to highlight inline
+          // HTML, which notes do not use. Our own keymap and pasteLink replace its other parts.
+          markdownSupport,
           keymap.of([...historyKeymap, ...defaultKeymap]),
           syntaxHighlighting(proseHighlight),
           live.current.of(raw ? [] : liveExtensions),

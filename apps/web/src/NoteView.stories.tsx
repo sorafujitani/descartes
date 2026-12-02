@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, fn, waitFor, within } from "storybook/test";
-import { NoteView } from "./NoteView";
+import { CARET_BLINKS, NoteView } from "./NoteView";
 import { markdownFixture } from "../.storybook/fixtures";
 import { expectReadableEditor } from "../.storybook/geometry";
 
@@ -134,5 +134,28 @@ export const NaturalListEditing: Story = {
     );
     await expect(canvas.queryByRole("textbox", { name: "項目を追加" })).not.toBeInTheDocument();
     expectReadableEditor(canvasElement);
+  },
+};
+
+export const CaretStopsBlinking: Story = {
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    const editor = await canvas.findByRole("textbox", { name: "Markdown本文" });
+    await userEvent.click(editor);
+    const layer = canvasElement.querySelector<HTMLElement>(".cm-cursorLayer")!;
+    // A finite blink: an endless one keeps repainting (and the Mac app's GPU process busy).
+    await waitFor(() =>
+      expect(getComputedStyle(layer).animationIterationCount).toBe(String(CARET_BLINKS)),
+    );
+    const blink = () =>
+      layer.getAnimations().find((animation) => animation instanceof CSSAnimation);
+    await waitFor(() => expect(blink()).toBeDefined());
+    // After the last blink the animation is finished and the caret stays visible.
+    blink()!.finish();
+    await expect(blink()?.playState ?? "finished").toBe("finished");
+    await expect(getComputedStyle(layer).opacity).toBe("1");
+    // Typing (or moving the caret) starts the blink again.
+    await userEvent.keyboard("{End}x");
+    await waitFor(() => expect(blink()?.playState).toBe("running"));
   },
 };
