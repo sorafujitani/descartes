@@ -134,12 +134,18 @@ const hiddenMark = Decoration.replace({});
 const inlineCode = Decoration.mark({ class: "cm-inline-code" });
 const linkLabel = Decoration.mark({ class: "cm-link-label" });
 const inlineMarks = new Set(["EmphasisMark", "CodeMark", "StrikethroughMark"]);
+/** Modal commands can place the caret inside marks the regular editor skips. */
+export const revealModalSyntax = Facet.define<boolean, boolean>({
+  combine: (values) => values.includes(true),
+});
 function taskDecorations(view: EditorView): DecorationSet {
   const ranges: ReturnType<Decoration["range"]>[] = [];
-  /** Whether the caret or a selection touches [from, to] (then its Markdown is shown). */
+  const modal = view.state.facet(revealModalSyntax);
+  const selection = view.state.selection.ranges;
   const editing = (from: number, to: number) =>
-    view.hasFocus &&
-    view.state.selection.ranges.some((range) => range.from <= to && range.to >= from);
+    (view.hasFocus || modal) && selection.some((range) => range.from <= to && range.to >= from);
+  const onMarker = (from: number, to: number) =>
+    modal && selection.some((range) => range.from < to && range.to >= from);
   const first = view.state.doc.line(1);
   if (/^#[ \t]*$/.test(first.text)) ranges.push(titlePlaceholder.range(first.to));
   for (const visible of view.visibleRanges)
@@ -198,7 +204,7 @@ function taskDecorations(view: EditorView): DecorationSet {
             if (parent.name === "BulletList" || parent.name === "OrderedList") depth++;
           const indent = Math.max(0, Math.min(maxDepth, depth));
           const leading = view.state.doc.sliceString(line.from, node.from);
-          if (leading && /^[ \t]+$/.test(leading))
+          if (leading && /^[ \t]+$/.test(leading) && !onMarker(line.from, node.from))
             ranges.push(Decoration.replace({ atomic: true }).range(line.from, node.from));
           const mark = view.state.doc.sliceString(node.from, node.to);
           const task = /^[ \t]+\[[ xX]\]/.test(view.state.doc.sliceString(node.to, node.to + 5));
@@ -223,7 +229,7 @@ function taskDecorations(view: EditorView): DecorationSet {
           const space = view.state.doc.sliceString(node.to, node.to + 1) === " " ? 1 : 0;
           // Every quote level ("> > ") becomes its own bar.
           const nested = /^[ \t]*(?:>[ \t]?)*$/.test(prefix);
-          if (nested && (space || node.to === line.to)) {
+          if (nested && (space || node.to === line.to) && !onMarker(node.from, node.to + space)) {
             if (/^[ \t]*$/.test(prefix))
               ranges.push(
                 Decoration.line({
@@ -237,7 +243,12 @@ function taskDecorations(view: EditorView): DecorationSet {
           const after = view.state.doc.sliceString(node.to, node.to + 5);
           // Task items are drawn by their checkbox; ordered items keep their numbers.
           // The dot covers the marker and its space, so the text starts where wrapped lines do.
-          if (/^[-*+]$/.test(mark) && /^[ \t]/.test(after) && !/^[ \t]+\[[ xX]\]/.test(after))
+          if (
+            /^[-*+]$/.test(mark) &&
+            /^[ \t]/.test(after) &&
+            !/^[ \t]+\[[ xX]\]/.test(after) &&
+            !onMarker(node.from, node.to + 1)
+          )
             ranges.push(bullet.range(node.from, node.to + 1));
         } else if (node.name === "TaskMarker") {
           const line = view.state.doc.lineAt(node.from);
@@ -245,16 +256,16 @@ function taskDecorations(view: EditorView): DecorationSet {
           const list = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+$/.exec(prefix);
           const from = list ? line.from + list[1].length : node.from;
           const checked = view.state.doc.sliceString(node.from + 1, node.from + 2) !== " ";
-          ranges.push(
-            Decoration.replace({
-              atomic: true,
-              widget: new TaskCheckbox(node.from + 1, checked, view.state.readOnly),
-            }).range(
-              from,
-              // The checkbox covers its following space too (see the bullet above).
-              view.state.doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to,
-            ),
-          );
+          // The checkbox covers its following space too (see the bullet above).
+          const to =
+            view.state.doc.sliceString(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+          if (!onMarker(from, to))
+            ranges.push(
+              Decoration.replace({
+                atomic: true,
+                widget: new TaskCheckbox(node.from + 1, checked, view.state.readOnly),
+              }).range(from, to),
+            );
           if (checked && node.to < line.to)
             ranges.push(Decoration.mark({ class: "cm-completed-task" }).range(node.to, line.to));
         } else if (node.name === "Image") {
@@ -262,12 +273,7 @@ function taskDecorations(view: EditorView): DecorationSet {
           const image = /^!\[([^\]\n]*)\]\(([^\s)]+)\)$/.exec(source);
           const name = imagePath.exec(image?.[2] ?? "")?.[1];
           const line = view.state.doc.lineAt(node.from);
-          const editingLine =
-            view.hasFocus &&
-            view.state.selection.ranges.some(
-              (range) => range.from <= line.to && range.to >= line.from,
-            );
-          if (name && image && !editingLine)
+          if (name && image && !editing(line.from, line.to))
             ranges.push(
               Decoration.replace({
                 atomic: true,
@@ -283,11 +289,7 @@ function taskDecorations(view: EditorView): DecorationSet {
           for (let number = first.number; number <= last.number; number++) {
             const line = view.state.doc.line(number);
             const fence = number === first.number || (number === last.number && closes);
-            const editingLine =
-              view.hasFocus &&
-              view.state.selection.ranges.some(
-                (range) => range.from <= line.to && range.to >= line.from,
-              );
+            const editingLine = editing(line.from, line.to);
             const classes = ["cm-code-line"];
             if (number === first.number) classes.push("cm-code-first");
             if (number === last.number) classes.push("cm-code-last");
@@ -299,23 +301,13 @@ function taskDecorations(view: EditorView): DecorationSet {
         } else if (node.name === "HorizontalRule") {
           // "---" shows as a rule away from the caret (as the Mac app always drew it).
           const line = view.state.doc.lineAt(node.from);
-          const editingLine =
-            view.hasFocus &&
-            view.state.selection.ranges.some(
-              (range) => range.from <= line.to && range.to >= line.from,
-            );
-          if (!editingLine) {
+          if (!editing(line.from, line.to)) {
             ranges.push(Decoration.line({ class: "cm-rule" }).range(line.from));
             ranges.push(Decoration.replace({}).range(node.from, node.to));
           }
         } else if (node.name === "HeaderMark") {
           const line = view.state.doc.lineAt(node.from);
-          const editingLine =
-            view.hasFocus &&
-            view.state.selection.ranges.some(
-              (range) => range.from <= line.to && range.to >= line.from,
-            );
-          if (!editingLine)
+          if (!editing(line.from, line.to))
             ranges.push(
               Decoration.replace({ atomic: true }).range(node.from, Math.min(line.to, node.to + 1)),
             );
@@ -337,6 +329,7 @@ const liveMarkdown = ViewPlugin.fromClass(
         update.selectionSet ||
         update.focusChanged ||
         update.state.readOnly !== update.startState.readOnly ||
+        update.state.facet(revealModalSyntax) !== update.startState.facet(revealModalSyntax) ||
         syntaxTree(update.state) !== syntaxTree(update.startState)
       )
         this.decorations = taskDecorations(update.view);

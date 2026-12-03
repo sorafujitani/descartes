@@ -1,5 +1,11 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from "react";
-import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
+import {
+  Annotation,
+  Compartment,
+  EditorState,
+  Transaction,
+  type Extension,
+} from "@codemirror/state";
 import { linkAt, todoShortcut, wrapOnType } from "@descartes/shared";
 import { EditorView, drawSelection, keymap } from "@codemirror/view";
 import { defaultKeymap, history, isolateHistory, historyKeymap } from "@codemirror/commands";
@@ -28,6 +34,7 @@ export type NoteViewHandle = {
   command(name: EditCommand): boolean;
 };
 const externalChange = Annotation.define<boolean>();
+const noKeyboardExtension: Extension = [];
 
 /** One document, one selection/undo history. Markdown is never split into form fields or reserialized. */
 export const NoteView = forwardRef<
@@ -39,16 +46,27 @@ export const NoteView = forwardRef<
     readOnly?: boolean;
     /** Show the raw Markdown: no hidden marks, widgets or typing shortcuts (Mac source mode). */
     raw?: boolean;
+    /** Optional keybindings that should take precedence over the default editor keys. */
+    keyboardExtension?: Extension;
     /** Resolves repository image names to URLs; the web app uses /api/assets/. */
     assetUrl?: (name: string) => string;
   }
 >(function NoteView(
-  { markdown: source, onChange, focusAt, readOnly = false, raw = false, assetUrl },
+  {
+    markdown: source,
+    onChange,
+    focusAt,
+    readOnly = false,
+    raw = false,
+    keyboardExtension = noKeyboardExtension,
+    assetUrl,
+  },
   ref,
 ) {
   const root = useRef<HTMLElement>(null);
   const editor = useRef<EditorView | null>(null);
   const access = useRef(new Compartment());
+  const keyboard = useRef(new Compartment());
   const live = useRef(new Compartment());
   const rawRef = useRef(raw);
   rawRef.current = raw;
@@ -136,6 +154,7 @@ export const NoteView = forwardRef<
           drawSelection(),
           EditorView.lineWrapping,
           access.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+          keyboard.current.of(keyboardExtension),
           noteKeymap,
           // The bare GFM language, not markdown(): that always bundles HTML, CSS and JavaScript
           // parsers (about a fifth of the app) for inline HTML, which this editor never styles.
@@ -262,6 +281,12 @@ export const NoteView = forwardRef<
     });
     if (!readOnly && pendingFocus.current) focusWhenEditable();
   }, [readOnly]);
+  useLayoutEffect(() => {
+    const view = editor.current;
+    if (view && keyboard.current.get(view.state) !== keyboardExtension) {
+      view.dispatch({ effects: keyboard.current.reconfigure(keyboardExtension) });
+    }
+  }, [keyboardExtension]);
   useLayoutEffect(() => {
     editor.current?.dispatch({ effects: live.current.reconfigure(raw ? [] : liveExtensions) });
   }, [raw]);

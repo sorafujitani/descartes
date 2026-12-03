@@ -3,7 +3,7 @@ import SwiftUI
 import WebKit
 
 /// The note editor is the web app's CodeMirror editor (apps/web/editor.html), loaded into a
-/// WKWebView, so editing behaves the same in the browser and on the Mac. Swift owns the document
+/// WKWebView with optional Vim keys. Swift owns the document
 /// (loading, saving, autosave); the page owns editing.
 ///
 /// `descartes-editor://app/…` serves the built editor files and, under `asset/`, note images
@@ -104,6 +104,18 @@ private extension Result where Failure == Error {
   }
 }
 
+enum VimMode: String {
+  case normal, insert, visual, linewise, blockwise, replace
+
+  var label: String {
+    switch self {
+    case .linewise: return "VISUAL LINE"
+    case .blockwise: return "VISUAL BLOCK"
+    default: return rawValue.uppercased()
+    }
+  }
+}
+
 /// Connects a Notebook to the editor page. Created once per notebook; menus send commands here.
 @MainActor final class EditorBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
   WKUIDelegate
@@ -147,8 +159,7 @@ private extension Result where Failure == Error {
     return view
   }
 
-  /// Pushes the notebook's state to the page: a newly opened note, source mode, zoom
-  /// and focus requests.
+  /// Pushes the current note, editor options and focus requests to the page.
   func sync() {
     guard ready, let book else { return }
     if shownRevision != book.revision {
@@ -158,7 +169,7 @@ private extension Result where Failure == Error {
     }
     let options: [String: AnyHashable] = [
       "readOnly": book.busy, "raw": book.source,
-      "zoom": book.zoom,
+      "zoom": book.zoom, "vimEnabled": book.vimEnabled,
     ]
     if options != shownOptions {
       shownOptions = options
@@ -208,6 +219,14 @@ private extension Result where Failure == Error {
       book.text = markdown
       // Checking a box saves right away, like the web app.
       if body["persist"] as? Bool == true { book.autosave() }
+    case "vim-mode":
+      if let book, book.vimEnabled, let raw = body["mode"] as? String,
+        let mode = VimMode(rawValue: raw), book.vimMode != mode
+      {
+        book.vimMode = mode
+      }
+    case "save":
+      if let book, book.vimEnabled, !book.busy, !book.picking { book.save() }
     default: break
     }
     observe?(type)

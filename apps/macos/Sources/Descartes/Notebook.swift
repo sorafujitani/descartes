@@ -25,6 +25,11 @@ import SwiftUI
     didSet { UserDefaults.standard.set(zoom, forKey: "noteZoomTenths") }
   }
   @Published var source = false
+  static let vimPreferenceKey = "vimKeybindingsEnabled"
+  @Published var vimEnabled = UserDefaults.standard.bool(forKey: Notebook.vimPreferenceKey) {
+    didSet { UserDefaults.standard.set(vimEnabled, forKey: Self.vimPreferenceKey) }
+  }
+  @Published var vimMode = VimMode.normal
   @Published var focusRequest = 0
   /// Blocking work (loading, switching documents). Saving never blocks typing.
   @Published var busy = false

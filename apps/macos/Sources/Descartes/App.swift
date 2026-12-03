@@ -61,8 +61,14 @@ struct NoteWindow: View {
         )
         .lineLimit(2).help(book.message).frame(maxWidth: .infinity, alignment: .leading)
         Text("\(book.text.count) characters").monospacedDigit().foregroundStyle(.secondary)
-        HStack {
+        HStack(spacing: 8) {
           Spacer()
+          if book.vimEnabled && !book.busy {
+            Text(book.vimMode.label)
+              .font(.system(size: 10, weight: .medium, design: .monospaced))
+              .foregroundStyle(.secondary)
+              .accessibilityLabel("Vim: \(book.vimMode.label)")
+          }
           Button {
             book.source.toggle()
           } label: {
@@ -80,7 +86,9 @@ struct NoteWindow: View {
     .sheet(isPresented: $book.picking) { PickerSheet(book: book).presentationBackground(.clear) }
   }
 }
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
+  NSMenuItemValidation
+{
   let book = Notebook(demo: CommandLine.arguments.contains("--demo"))
   var window: NSWindow!
   /// A small note window by default: quick to open and to keep beside other apps. A smaller
@@ -130,6 +138,20 @@ struct NoteWindow: View {
   @objc func zoomIn() { book.zoom = min(20, book.zoom + 1) }
   @objc func zoomOut() { book.zoom = max(5, book.zoom - 1) }
   @objc func actualSize() { book.zoom = 10 }
+  @objc func toggleVim() {
+    guard !book.busy, !book.picking else { return }
+    book.vimMode = .normal
+    book.vimEnabled.toggle()
+    book.editor.sync()
+    book.editor.focus()
+  }
+  func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    if item.action == #selector(toggleVim) {
+      item.state = book.vimEnabled ? .on : .off
+      return !book.busy && !book.picking
+    }
+    return true
+  }
   /// Returns the window to the small default size, keeping its top-left corner in place.
   @objc func compactWindow() {
     guard let window else { return }
@@ -173,6 +195,14 @@ struct NoteWindow: View {
       "文書検索：↑↓で選択、Returnで開く、Escで閉じる",
     ] {
       tips.addItem(withTitle: tip, action: nil, keyEquivalent: "")
+    }
+    if book.vimEnabled {
+      for tip in [
+        "Vim：i で入力 · Esc でノーマルモード · v / V で選択",
+        "Vim：/ で本文内を検索 · :w または ⌘S で保存",
+      ] {
+        tips.addItem(withTitle: tip, action: nil, keyEquivalent: "")
+      }
     }
     panel.addItem(withTitle: "入力・検索のキー操作", action: nil, keyEquivalent: "").submenu = tips
     panel.popUp(
@@ -260,6 +290,9 @@ struct NoteWindow: View {
         item.allowsKeyEquivalentWhenHidden = true
       }
     }
+    view.addItem(.separator())
+    view.addItem(withTitle: "Vimキーバインド", action: #selector(toggleVim), keyEquivalent: "")
+      .target = self
     view.addItem(.separator())
     let compact = view.addItem(
       withTitle: "ウィンドウを標準の大きさに戻す", action: #selector(compactWindow), keyEquivalent: "0")

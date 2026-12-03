@@ -52,6 +52,43 @@ import XCTest
       "window.descartes.focus(); window.descartes.select(\(caret), \(caret));"
         + "document.execCommand('insertText', false, \(String(reflecting: text)))")
   }
+  func press(_ key: String, keyCode: Int = 0, control: Bool = false) async throws {
+    _ = try await js(
+      "document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {"
+        + "key: \(String(reflecting: key)), keyCode: \(keyCode), ctrlKey: \(control), "
+        + "bubbles: true, cancelable: true }))")
+  }
+  /// Route ASCII keys through AppKit and WKWebView using the US ANSI virtual key codes.
+  func pressNative(_ keys: String, with flags: NSEvent.ModifierFlags = []) throws {
+    let base = Array("`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./")
+    let shifted = Array("~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?")
+    let codes: [UInt16] = [
+      50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24,
+      12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42,
+      0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39,
+      6, 7, 8, 9, 11, 45, 46, 43, 47, 44,
+    ]
+    for key in keys {
+      let index = base.firstIndex(of: key) ?? shifted.firstIndex(of: key)
+      let code: UInt16
+      let modifiers: NSEvent.ModifierFlags
+      switch key {
+      case "\u{1b}": (code, modifiers) = (53, [])
+      case " ": (code, modifiers) = (49, [])
+      case "\r": (code, modifiers) = (36, [])
+      default:
+        let keyIndex = try XCTUnwrap(index, "Unsupported test key: \(key)")
+        (code, modifiers) = (codes[keyIndex], base[keyIndex] == key ? [] : .shift)
+      }
+      let value = String(key)
+      let event = try XCTUnwrap(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: modifiers.union(flags),
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: value, charactersIgnoringModifiers: value, isARepeat: false, keyCode: code))
+      window.sendEvent(event)
+    }
+  }
 }
 
 final class EditorBridgeTests: XCTestCase {
@@ -142,7 +179,208 @@ final class EditorBridgeTests: XCTestCase {
       try await editor.js("window.descartes.text()") as? String == "# "
     }
   }
+}
 
+final class VimCommandTests: XCTestCase {
+  @MainActor func testVimEditingInTheMacEditor() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let key = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    UserDefaults.standard.removeObject(forKey: key)
+    let editor = try await EditorHarness("# T\n**milk**\n- [ ] tea")
+    let book = editor.book
+    XCTAssertFalse(book.vimEnabled)
+    book.vimEnabled = true
+    book.editor.sync()
+    try await editor.until("Vim normal mode") { try await editor.count(".cm-vimMode") == 1 }
+    XCTAssertTrue(Notebook(demo: true).vimEnabled)
+    let checkboxes = try await editor.count(".cm-task-checkbox")
+    XCTAssertEqual(checkboxes, 1, "Vim keeps live Markdown enabled")
+
+    _ = try await editor.js("window.descartes.focus()")
+    try await editor.press("Tab", keyCode: 9)
+    XCTAssertEqual(book.text, "# T\n**milk**\n- [ ] tea")
+    try await editor.press("l")
+    try await editor.press("l")
+    try await editor.press("c")
+    try await editor.press("i")
+    try await editor.press("w")
+    try await editor.until("change inside a formatted word") {
+      book.vimMode == .insert && book.text == "# T\n****\n- [ ] tea"
+    }
+    _ = try await editor.js("document.execCommand('insertText', false, '牛乳')")
+    try await editor.until("inserted Japanese text", timeout: 2) { book.text.contains("牛乳") }
+    XCTAssertEqual(book.text, "# T\n**牛乳**\n- [ ] tea")
+    try await editor.press("Escape", keyCode: 27)
+    try await editor.until("back in normal mode") { book.vimMode == .normal }
+    try await editor.press("v", control: true)
+    try await editor.until("visual block mode") { book.vimMode == .blockwise }
+    try await editor.press("Escape", keyCode: 27)
+    try await editor.press("V")
+    try await editor.until("visual line mode") { book.vimMode == .linewise }
+    try await editor.press("d")
+    try await editor.until("deleted the selected line") { book.text == "# T\n- [ ] tea" }
+    try await editor.press("u")
+    try await editor.until("Vim undo", timeout: 2) { book.text.contains("牛乳") }
+    XCTAssertEqual(book.text, "# T\n**牛乳**\n- [ ] tea")
+    try await editor.press("r", control: true)
+    try await editor.until("Vim redo") { book.text == "# T\n- [ ] tea" }
+    try await editor.press("G")
+    try await editor.press("0")
+    try await editor.until("task marker is visible under the Vim caret") {
+      try await editor.js("document.querySelector('.cm-line:last-child')?.textContent") as? String
+        == "- [ ] tea"
+    }
+
+    book.vimEnabled = false
+    book.editor.sync()
+    try await editor.until("Vim disabled") { try await editor.count(".cm-vimMode") == 0 }
+    book.editor.run("undo")
+    try await editor.until("undo history survived toggling") { book.text == "# T\n**牛乳**\n- [ ] tea" }
+    try await editor.type("!", at: 3)
+    try await editor.until("regular typing after disabling Vim") { book.text.hasPrefix("# T!\n") }
+  }
+
+  @MainActor func testVimCommandsAreNotInsertedAsText() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let key = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    let original = "# T\nalpha beta"
+    let editor = try await EditorHarness(original)
+    let book = editor.book
+    try await editor.until("Vim enabled") { try await editor.count(".cm-vimMode") == 1 }
+    editor.window.makeFirstResponder(editor.view)
+
+    // WKWebView can deliver IME text without a usable keydown. Normal mode must not insert it.
+    try await editor.type("a", at: 4)
+    let unchanged = try await editor.js("window.descartes.text()") as? String
+    XCTAssertEqual(unchanged, original)
+
+    try editor.pressNative("ea")
+    try await editor.until("a enters Insert mode") { book.vimMode == .insert }
+    _ = try await editor.js("document.execCommand('insertText', false, '!')")
+    try await editor.until("e moved to the end of alpha, a appended after it") {
+      book.text == "# T\nalpha! beta"
+    }
+    try editor.pressNative("\u{1b}")
+    try await editor.until("Escape returns to Normal") { book.vimMode == .normal }
+    try editor.pressNative("i")
+    try await editor.until("i enters Insert mode") { book.vimMode == .insert }
+    _ = try await editor.js("document.execCommand('insertText', false, '日')")
+    try await editor.until("Insert still accepts Japanese text") { book.text == "# T\nalpha日! beta" }
+  }
+
+  @MainActor func testVimCommandFamiliesThroughNativeKeyEvents() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let key = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    struct Fixtures: Decodable {
+      struct Scenario: Decodable {
+        let name: String
+        let body: String
+        let keys: String
+        let expect: String
+      }
+      let vimScenarios: [Scenario]
+    }
+    let fixture = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .appending(path: "tests/fixtures/editing-scenarios.json")
+    let scenarios = try JSONDecoder().decode(Fixtures.self, from: Data(contentsOf: fixture)).vimScenarios
+    let editor = try await EditorHarness("# T\nstart")
+    try await editor.until("Vim enabled") { try await editor.count(".cm-vimMode") == 1 }
+    editor.window.makeFirstResponder(editor.view)
+    for example in scenarios {
+      let markdown = "# T\n" + example.body
+      let expected = "# T\n" + example.expect
+      _ = try await editor.js("window.descartes.load(\(String(reflecting: markdown)), 4)")
+      try await editor.until("loaded: \(example.name)") {
+        try await editor.js("window.descartes.text()") as? String == markdown
+      }
+      try editor.pressNative(example.keys)
+      try await editor.until(example.name, timeout: 2) {
+        try await editor.js("window.descartes.text()") as? String == expected
+      }
+      let actual = try await editor.js("window.descartes.text()") as? String
+      XCTAssertEqual(actual, expected, example.name)
+    }
+  }
+
+  @MainActor func testNativeVisualBlockAndControlBindings() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let preference = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: preference)
+    defer { UserDefaults.standard.set(previous, forKey: preference) }
+    UserDefaults.standard.set(true, forKey: preference)
+    let editor = try await EditorHarness("# T\nalpha\nbravo\ncharlie")
+    let book = editor.book
+    try await editor.until("Vim enabled") { try await editor.count(".cm-vimMode") == 1 }
+    editor.window.makeFirstResponder(editor.view)
+    _ = try await editor.js("window.descartes.focus()")
+
+    try editor.pressNative("v", with: .control)
+    try await editor.until("Control-V enters block mode") { book.vimMode == .blockwise }
+    try editor.pressNative("jjI-\u{1b}")
+    try await editor.until("block insertion applies to all selected lines") {
+      book.vimMode == .normal && book.text == "# T\n-alpha\n-bravo\n-charlie"
+    }
+    try editor.pressNative("u")
+    try await editor.until("undo block insert") { book.text == "# T\nalpha\nbravo\ncharlie" }
+    try editor.pressNative("r", with: .control)
+    try await editor.until("redo block insert") { book.text == "# T\n-alpha\n-bravo\n-charlie" }
+    try editor.pressNative("i")
+    try await editor.until("Insert mode") { book.vimMode == .insert }
+    try editor.pressNative("[", with: .control)
+    try await editor.until("Control-[ leaves Insert mode") { book.vimMode == .normal }
+  }
+
+  @MainActor func testVimSearchAndWriteUseTheEmbeddedEditor() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let key = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    let book = Notebook(demo: true, store: { markdown, base in
+      Document(id: base?.id ?? UUID(), title: Notebook.title(of: markdown), markdown: markdown, sha: "saved")
+    })
+    book.timing.idle = .seconds(60)
+    let editor = try await EditorHarness("# T\nfirst\nfind this\nfind me", book: book)
+    try await editor.until("Vim enabled on launch") { try await editor.count(".cm-vimMode") == 1 }
+    editor.window.makeFirstResponder(editor.view)
+    _ = try await editor.js("window.descartes.focus()")
+    try editor.pressNative("/")
+    try await editor.until("Vim search prompt focused") {
+      try await editor.js("!!document.activeElement.closest('.cm-vim-panel')") as? Bool == true
+    }
+    try editor.pressNative("find\rndd")
+    try await editor.until("repeat search and delete the next match") {
+      book.text == "# T\nfirst\nfind this"
+    }
+    XCTAssertNil(book.base)
+    try editor.pressNative(":")
+    try await editor.until("Vim command prompt focused") {
+      try await editor.js("!!document.activeElement.closest('.cm-vim-panel')") as? Bool == true
+    }
+    try editor.pressNative("w\r")
+    try await editor.until(":w saved the note") { book.base?.markdown == "# T\nfirst\nfind this" }
+
+    try await editor.press("i")
+    try await editor.until("insert mode before switching") { book.vimMode == .insert }
+    book.new()
+    try await editor.until("new note starts in Normal mode") {
+      book.vimMode == .normal && book.text == "# "
+    }
+  }
+
+}
+
+extension EditorBridgeTests {
   @MainActor func testImagesLoadOnlyThroughTheAssetPath() async throws {
     try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
     // A solid red 60×40 PNG.
@@ -178,10 +416,13 @@ final class EditorBridgeTests: XCTestCase {
     let app = NSApplication.shared
     let previous = app.mainMenu
     let saved = UserDefaults.standard.object(forKey: "noteZoomTenths")
+    let vimPreference = UserDefaults.standard.object(forKey: Notebook.vimPreferenceKey)
     defer {
       app.mainMenu = previous
       UserDefaults.standard.set(saved, forKey: "noteZoomTenths")
+      UserDefaults.standard.set(vimPreference, forKey: Notebook.vimPreferenceKey)
     }
+    UserDefaults.standard.removeObject(forKey: Notebook.vimPreferenceKey)
     let delegate = AppDelegate()
     delegate.buildMenus()
     // The menu and the page edit the same notebook, so a shortcut run by both would show.
@@ -213,6 +454,18 @@ final class EditorBridgeTests: XCTestCase {
     let zoom = delegate.book.zoom
     try press("-", 27, .command)
     try await editor.until("zoom") { delegate.book.zoom == max(5, zoom - 1) }
+
+    let viewMenu = try XCTUnwrap(app.mainMenu?.items.compactMap(\.submenu).first { $0.title == "View" })
+    let toggle = try XCTUnwrap(viewMenu.items.first { $0.action == #selector(AppDelegate.toggleVim) })
+    viewMenu.update()
+    XCTAssertEqual(toggle.state, .off)
+    XCTAssertTrue(app.sendAction(try XCTUnwrap(toggle.action), to: toggle.target, from: toggle))
+    try await editor.until("Vim enabled by the View menu") { try await editor.count(".cm-vimMode") == 1 }
+    viewMenu.update()
+    XCTAssertEqual(toggle.state, .on)
+    _ = try await editor.js("window.descartes.select(4, 6)")
+    try press("b", 11, .command)
+    try await editor.until("⌘B still formats a selection in Vim mode") { editor.book.text == "# T\n**牛乳**" }
   }
 
   @MainActor func testMenusRouteEditingCommandsToTheEditor() throws {

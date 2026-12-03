@@ -452,5 +452,90 @@
       "keys": "{cmd-backspace}卵",
       "expect": "# T\n- [ ] 卵"
     }
+  ],
+  "vimAbout": "macOS Vim scenarios send native ANSI key events to WKWebView. Each case starts in Normal mode at the beginning of body, below a fixed title. In keys, \\u001b is Esc and \\r is Return.",
+  "vimScenarios": [
+    { "name": "hjkl movement", "body": "alpha\nbeta", "keys": "ljhkx", "expect": "lpha\nbeta" },
+    {
+      "name": "word movement with a count",
+      "body": "one two three",
+      "keys": "2wx",
+      "expect": "one two hree"
+    },
+    {
+      "name": "operator and text object",
+      "body": "say (one two)!",
+      "keys": "wdi(",
+      "expect": "say ()!"
+    },
+    {
+      "name": "character search and repeat",
+      "body": "xaxbxcd",
+      "keys": "fx;x",
+      "expect": "xaxbcd"
+    },
+    {
+      "name": "count before an operator",
+      "body": "first\nsecond\nthird",
+      "keys": "2dd",
+      "expect": "third"
+    },
+    {
+      "name": "line selection and paste",
+      "body": "one\ntwo",
+      "keys": "VyGp",
+      "expect": "one\ntwo\none"
+    },
+    {
+      "name": "named register",
+      "body": "one two three",
+      "keys": "\"ayw$\"ap",
+      "expect": "one two threeone "
+    },
+    { "name": "replace a character", "body": "one two", "keys": "wrT", "expect": "one Two" },
+    { "name": "overwrite mode", "body": "one two", "keys": "wRTHR\u001b", "expect": "one THR" },
+    {
+      "name": "insert and repeat an edit",
+      "body": "one two",
+      "keys": "ciwX\u001bw.",
+      "expect": "X X"
+    },
+    {
+      "name": "open a line and return to Normal",
+      "body": "one\ntwo",
+      "keys": "oadded\u001bj0x",
+      "expect": "one\nadded\nwo"
+    },
+    {
+      "name": "record and repeat a macro",
+      "body": "one\ntwo\nthree",
+      "keys": "qaxjq2@a",
+      "expect": "ne\nwo\nhree"
+    },
+    {
+      "name": "jump to a mark",
+      "body": "one\ntwo\nthree",
+      "keys": "jmaG`ax",
+      "expect": "one\nwo\nthree"
+    },
+    {
+      "name": "jump to start and end",
+      "body": "one\ntwo\nthree",
+      "keys": "Gxggjdd",
+      "expect": "two\nhree"
+    },
+    { "name": "select and uppercase", "body": "one two", "keys": "veU", "expect": "ONE two" },
+    {
+      "name": "Ex substitution",
+      "body": "one one\ntwo one",
+      "keys": ":%s/one/ONE/g\r",
+      "expect": "ONE ONE\ntwo ONE"
+    },
+    {
+      "name": "cancel a pending command",
+      "body": "one two",
+      "keys": "d\u001bwx",
+      "expect": "one wo"
+    }
   ]
 }

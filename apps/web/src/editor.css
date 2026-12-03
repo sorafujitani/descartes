@@ -13,6 +13,29 @@ body {
 .embedded-note .cm-content {
   min-height: calc(100vh - 2rem);
 }
+.embedded-note .cm-editor.cm-focused .cm-fat-cursor {
+  background: rgb(168 168 168 / 55%);
+}
+.embedded-note .cm-editor:not(.cm-focused) .cm-fat-cursor {
+  outline-color: #a8a8a8;
+}
+/* Keep Vim's search/command prompt in view even in a long note. */
+.embedded-note .cm-editor .cm-panels-bottom {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 2;
+  background: var(--color-code-bg);
+  color: var(--color-text);
+  border-top: 1px solid var(--color-border);
+}
+.embedded-note .cm-vim-panel {
+  padding: 0.35rem 21px;
+  font-size: 0.85rem;
+}
+.embedded-note .cm-vim-panel input {
+  padding: 0.2rem 0.35rem;
+  color: inherit;
+}
 .find-bar {
   position: sticky;
   top: 0;
