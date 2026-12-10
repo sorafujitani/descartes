@@ -19,10 +19,10 @@ No GitHub, Cloudflare, Access session, private notes or secrets are needed.
 
 - App: one integrated document editor, natural typing/Enter, explicit save,
   checkbox persistence, new document and list error.
-- NotePalette: the ⌘P note switcher — recent notes first, title/full-text search, keyboard selection, empty and error states.
+- NotePalette: the ⌘P note switcher — recent notes first, title/full-text search (Tab, or the row offered when no title matches), keyboard selection, empty and error states.
 - Markdown: paragraphs, headings, nested bullets, numbered lists, tasks, code,
   quote, inline formatting, links and table; checkbox and row interaction.
-- NoteView: one accessible document textbox, typing, checkbox interaction and Return-to-continue/exit task lists.
+- NoteView: one accessible document textbox, typing, checkbox interaction and Return-to-continue/exit task lists; pasted and dropped image uploads (typing while uploading, scaling down large images).
 - Full-document selection/paste, Undo/Redo and exact Markdown preservation on save.
 - `geometry.ts`: real layout widths, readable font size, page overflow, compact
   paragraph/list blocks and CodeMirror lines, no viewport-sized gaps and no

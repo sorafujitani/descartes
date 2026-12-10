@@ -7,8 +7,10 @@ import { useDocuments } from "./useDocuments";
 import { usePrefetch } from "./usePrefetch";
 import { useShortcuts } from "./useShortcuts";
 import { cacheNote, cachedNote, uncacheNote } from "./noteCache";
+import { imageLimits, prepareImage } from "./image-upload";
 import {
   ApiError,
+  attachTimeout,
   client,
   messageOf,
   shortcutHelp,
@@ -20,6 +22,11 @@ export { autosaveTiming } from "./useAutosave";
 const defaultId = new URLSearchParams(location.search).get("doc");
 const defaultApi = client(location.origin);
 const isMissing = (error: unknown) => error instanceof ApiError && error.status === 404;
+/**
+ * Switching notes or checking a device copy waits at most this long for images being uploaded.
+ * Each upload gives up after `attachTimeout` anyway; this also bounds a batch or a stuck image.
+ */
+export const uploadWait = attachTimeout + 10_000;
 const outdatedCopy =
   "このノートは別の場所で更新されています。入力した内容は残したまま自動保存を止めています。内容を控えてから開き直してください。";
 /** A note deleted elsewhere is neither served from the device nor reopened at start. */
@@ -58,6 +65,7 @@ export function App({
   const [busy, setBusy] = useState(Boolean(initialId && !cached)),
     [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const operation = useRef(Boolean(initialId && !cached));
   const latestText = useRef(text);
   latestText.current = text;
@@ -111,6 +119,7 @@ export function App({
     upsert,
     text,
     dirty,
+    uploading,
     latestText,
     currentRef,
     operation,
@@ -122,7 +131,7 @@ export function App({
     },
     verifying: () => verified.current,
   });
-  /** Blocking operations (loading, switching, uploading). Saves run separately and never block typing. */
+  /** Blocking operations (loading, switching). Saves and uploads run separately and never block typing. */
   const run = useCallback(async (fn: () => Promise<void>) => {
     if (operation.current) return false;
     operation.current = true;
@@ -169,25 +178,33 @@ export function App({
    */
   function revalidate(shown: Document, fresh: Promise<Document>, report: boolean) {
     const session = shownSession.current;
+    // An image still being uploaded counts as an edit: replacing the editor would drop it.
+    const unedited = () => latestText.current === shown.markdown && !area.current?.uploading;
+    /** An image being uploaded into unedited text decides the case: wait for it, but not forever. */
+    const settle = async () => {
+      if (latestText.current === shown.markdown) await uploadsSettled();
+      return session === shownSession.current;
+    };
     const done: Promise<void> = fresh
       .then(
-        (doc) => {
+        async (doc) => {
           // A late answer may predate a later save of this note; only the shown note's is current.
           if (session !== shownSession.current) return;
           // A save acknowledged first is newer than this answer, on screen and on the device.
           if (currentRef.current?.sha !== shown.sha) return;
           cacheNote(doc);
           if (doc.sha === shown.sha) return;
+          if (!(await settle()) || currentRef.current?.sha !== shown.sha) return;
           // Unedited: show the newer version in a new session, so undo cannot return to the old one.
-          if (latestText.current === shown.markdown) show(doc);
+          if (unedited()) show(doc);
           // Edited: keep the text on its cached base, so saving it would conflict; say so now.
           else pause(outdatedCopy);
         },
-        (error) => {
+        async (error) => {
           if (!isMissing(error)) return;
           forgetDeleted(shown.id);
-          if (session !== shownSession.current) return;
-          if (latestText.current === shown.markdown) {
+          if (session !== shownSession.current || !(await settle())) return;
+          if (unedited()) {
             select(undefined);
             if (report) setError(messageOf(error));
             return;
@@ -203,13 +220,29 @@ export function App({
       });
     verified.current = done;
   }
+  /** Resolves once the editor's images being uploaded are inserted, or after `uploadWait`. */
+  function uploadsSettled() {
+    const editor = area.current;
+    if (!editor?.uploading) return Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, uploadWait);
+    });
+    return Promise.race([editor.uploaded(), late]).finally(() => clearTimeout(timer));
+  }
   const switchTo = useCallback(
     (id?: string) => {
       if (operation.current) return;
       void run(async () => {
-        // Save before leaving; ask only when the latest text could not be saved.
+        // Images being uploaded are inserted first. Then save before leaving; ask only when the
+        // latest text could not be saved, or an image is still not uploaded after the wait.
+        await uploadsSettled();
         await flush();
-        if (unsaved() && !confirm("保存できなかった変更を破棄しますか？")) return;
+        if (
+          (unsaved() || area.current?.uploading) &&
+          !confirm("保存できなかった変更を破棄しますか？")
+        )
+          return;
         const copy = id ? cachedNote(id) : undefined;
         if (copy) {
           select(copy);
@@ -221,14 +254,26 @@ export function App({
     },
     [run, select],
   );
-  async function attach(file?: File) {
-    if (!file) return;
-    await run(async () => {
-      if (file.size > 4 * 1024 * 1024) throw new Error("画像は4 MiB以下にしてください。");
-      const { path } = await api.attach(file);
-      setText((t) => t + "\n\n![スクリーンショット](" + path + ")\n");
-    });
-  }
+  /** Uploads one image for the editor, which inserts it; failures are shown here. */
+  const uploadImage = useCallback(
+    async (file: File) => {
+      try {
+        if (file.type && !imageLimits.types.includes(file.type))
+          throw new Error("PNG、JPEG、WebPの画像を選んでください。");
+        const image = await prepareImage(file);
+        if (image.size > imageLimits.bytes) throw new Error("画像は4 MiB以下にしてください。");
+        return (await api.attach(image)).path;
+      } catch (error) {
+        setError(
+          error instanceof DOMException && error.name === "TimeoutError"
+            ? "画像のアップロードに時間がかかりすぎたため中止しました。"
+            : messageOf(error),
+        );
+        throw error;
+      }
+    },
+    [api],
+  );
   function updateNote(next: string, persist = false) {
     latestText.current = next;
     setText(next);
@@ -238,7 +283,6 @@ export function App({
   useEffect(() => localStorage.setItem("noteZoomTenths", String(zoom)), [zoom]);
   useShortcuts({
     busy,
-    current,
     query,
     text,
     save,
@@ -360,9 +404,10 @@ export function App({
           hidden
           ref={upload}
           type="file"
-          accept="image/png,image/jpeg,image/webp"
+          accept={imageLimits.types.join(",")}
+          multiple
           onChange={(e) => {
-            void attach(e.target.files?.[0]);
+            area.current?.uploadImages([...(e.target.files ?? [])]);
             e.target.value = "";
           }}
         />
@@ -374,6 +419,8 @@ export function App({
             ref={area}
             markdown={text}
             onChange={updateNote}
+            uploadImage={uploadImage}
+            onUploading={setUploading}
             readOnly={busy}
             // Only an untouched new note takes the caret, not text kept from a note deleted elsewhere.
             focusAt={!current && !busy && !dirty ? 2 : null}

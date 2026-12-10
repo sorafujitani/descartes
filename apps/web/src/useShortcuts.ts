@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import {
   continueList,
   findMatch,
@@ -7,7 +7,6 @@ import {
   insertLink,
   toggleTask,
   wrapSelection,
-  type Document,
   type Span,
 } from "@descartes/shared";
 import type { NoteViewHandle } from "./NoteView";
@@ -15,11 +14,11 @@ import { actionFor } from "./shortcuts";
 
 /**
  * The page's keyboard shortcuts (window keydown). Edits made here replace the whole text, so the
- * selection they produce is applied once the editor shows that text.
+ * selection they produce is applied once the editor shows that text. The listener is added once
+ * and reads the latest state through a ref, so typing does not re-register it.
  */
 export function useShortcuts({
   busy,
-  current,
   query,
   text,
   save,
@@ -35,7 +34,6 @@ export function useShortcuts({
   setZoom,
 }: {
   busy: boolean;
-  current: Document | undefined;
   query: string;
   text: string;
   save: () => Promise<void>;
@@ -50,6 +48,8 @@ export function useShortcuts({
   setFinding: Dispatch<SetStateAction<boolean>>;
   setZoom: Dispatch<SetStateAction<number>>;
 }) {
+  const latest = useRef({ busy, query, text, save, switchTo });
+  latest.current = { busy, query, text, save, switchTo };
   useEffect(() => {
     const range = pending.current;
     if (!range || !area.current) return;
@@ -75,13 +75,14 @@ export function useShortcuts({
       const field = area.current;
       if (!field) return;
       const from = forward ? field.selectionEnd : field.selectionStart;
-      const match = findMatch(field.value, query, from, forward);
+      const match = findMatch(field.value, latest.current.query, from, forward);
       if (!match) return;
       field.focus();
       field.setSelectionRange(match.start, match.end);
     }
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented) return;
+      const { busy, text, save, switchTo } = latest.current;
       const action = actionFor(event);
       if (!action || busy || event.isComposing) return;
       const target = event.target;
@@ -166,5 +167,5 @@ export function useShortcuts({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, current, query, save, switchTo, text]);
+  }, []);
 }
