@@ -32,7 +32,7 @@ async function scheduled(_controller: unknown, env: WorkerEnv) {
         timings: { total: performance.now() - started },
       }),
     );
-  if (!env.SEARCH_DB || !env.NOTEBOOK || !configured(env)) return log({ status: "skipped" });
+  if (!env.NOTEBOOK || !configured(env)) return log({ status: "skipped" });
   try {
     log({ status: "ok", ...(await (await notebookFor(env)).warm()) });
   } catch (error) {
