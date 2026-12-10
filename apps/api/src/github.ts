@@ -115,6 +115,12 @@ function snapshotOf(value: unknown): TreeSnapshot | undefined {
     return undefined;
   }
 }
+/** The tree version of the last complete warm, and when it completed. */
+type WarmMark = { version: string; at: number };
+function markOf(value: unknown): WarmMark | null {
+  const { version, at } = (value ?? {}) as { version?: unknown; at?: unknown };
+  return typeof version === "string" && typeof at === "number" ? { version, at } : null;
+}
 type Budget = { left: number };
 type Loaded = IndexBlob | IndexRow;
 export type GitHubRepository = Repository & {
@@ -159,15 +165,35 @@ export function github(
   const each = <T, R>(items: T[], fn: (item: T) => Promise<R>) =>
     mapConcurrent(CONCURRENCY, items, fn);
   const stored = durable(store);
+  // This adapter is the mark's only writer (one per Durable Object), so it is read at most once.
+  let mark: Promise<WarmMark | null> | undefined;
+  const readMark = () => (mark ??= stored.get(WARMED_KEY).then(markOf));
+  function writeMark(value: WarmMark | null) {
+    mark = Promise.resolve(value);
+    return stored.put(WARMED_KEY, value);
+  }
+  let hashed: { entries: Entry[]; version: Promise<string> } | undefined;
+  /** `treeVersion`, cached for the listing that a tree read and `warm` share. */
+  function versionOf(entries: Entry[]) {
+    if (hashed?.entries !== entries) hashed = { entries, version: treeVersion(entries) };
+    return hashed.version;
+  }
+  async function prune(entries: Entry[]) {
+    prunedAt = now();
+    // Pruning deletes the marked tree's rows that `entries` lack, so the mark is cleared first:
+    // otherwise a tree reverted to the marked one would be skipped with those rows missing.
+    const last = await readMark();
+    if (last && last.version !== (await versionOf(entries))) await writeMark(null);
+    await indexed((database) => database.prune(entries));
+  }
   const tree = documentTree(
     call,
     env.GITHUB_BRANCH || "main",
     now,
     async (entries) => {
       if (now() - prunedAt < PRUNE_INTERVAL) return;
-      prunedAt = now();
       // A save racing this tree read may lose its fresh row; that only costs one re-fetch.
-      await indexed((database) => database.prune(entries));
+      await prune(entries);
     },
     store && {
       load: async () => snapshotOf(await stored.get(TREE_KEY)),
@@ -402,18 +428,15 @@ export function github(
       const prunedBefore = prunedAt;
       const entries = await tree.read();
       report.documents = entries.length;
-      const version = store && (await treeVersion(entries));
+      const version = store && (await versionOf(entries));
       if (version !== undefined) {
-        const warmed = (await stored.get(WARMED_KEY)) as { version?: unknown; at?: unknown };
-        const age = typeof warmed?.at === "number" ? now() - warmed.at : NaN;
-        if (warmed?.version === version && age >= 0 && age < UNCHANGED_TTL)
+        const last = await readMark();
+        const age = last ? now() - last.at : NaN;
+        if (last?.version === version && age >= 0 && age < UNCHANGED_TTL)
           return { ...report, unchanged: true };
       }
       // The tree read may already have pruned; otherwise prune here so every run bounds the table.
-      if (prunedAt === prunedBefore) {
-        prunedAt = now();
-        await indexed((database) => database.prune(entries));
-      }
+      if (prunedAt === prunedBefore) await prune(entries);
       const known = await indexed((database) => database.titles(entries.map((e) => e.sha)));
       if (!known) return { ...report, remaining: entries.length };
       for (const [sha, title] of known) titles.set(sha, title);
@@ -440,7 +463,7 @@ export function github(
       }
       // Oversized documents never fit a row, so they do not keep the tree from being complete.
       if (version !== undefined && report.remaining === 0 && report.failed === 0)
-        await stored.put(WARMED_KEY, { version, at: now() });
+        await writeMark({ version, at: now() });
       return report;
     },
     async list(cursor) {

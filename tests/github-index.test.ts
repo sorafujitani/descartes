@@ -528,6 +528,34 @@ test("only a complete warm marks the tree, and the mark expires after the safety
   }
 });
 
+test("a prune for another tree clears the mark, so a tree reverted to the marked one is warmed again", async () => {
+  const db = new SqliteD1();
+  try {
+    const f = fixture(db, 3);
+    const storage = memoryStorage();
+    const notebook = f.fresh(storage);
+    const complete = { documents: 3, indexed: 3, failed: 0, oversized: 0, remaining: 0 };
+    assert.deepEqual(await notebook.warm(), complete);
+    const original = f.docs.get(idOf(0))!;
+    const indexed = (sha: string) =>
+      db.sqlite.prepare("SELECT count(*) AS count FROM search_blobs WHERE sha = ?").get(sha)!.count;
+    // Between cron runs the tree changes, and a request after the prune interval prunes by it.
+    f.external(idOf(0), "# Edited\nchanged");
+    f.advance(10 * 60_000);
+    await notebook.list(0);
+    assert.equal(indexed(original.sha), 0);
+    // Reverting the edit restores the marked tree, whose row is gone now.
+    f.docs.set(idOf(0), original);
+    f.advance(15 * 60_000);
+    assert.deepEqual(await f.fresh(storage).warm(), { ...complete, indexed: 1 });
+    assert.equal(indexed(original.sha), 1);
+    f.advance(15 * 60_000);
+    assert.equal((await f.fresh(storage).warm()).unchanged, true);
+  } finally {
+    db.close();
+  }
+});
+
 test("a failing store degrades warm and list to running without it", async () => {
   const db = new SqliteD1();
   const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
