@@ -30,6 +30,14 @@ export function indexRow({ sha, markdown }: IndexBlob): IndexRow {
 const isRow = (blob: IndexBlob | IndexRow): blob is IndexRow => "size" in blob;
 const entriesJson = (entries: IndexEntry[]) =>
   JSON.stringify(entries.map(({ id, sha }) => [id, sha]));
+const sortedJson = (entries: IndexEntry[]) =>
+  entriesJson([...entries].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0)));
+async function sha256(text: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+/** Hash of the sorted id/SHA pairs; equal trees have equal versions whatever their order. */
+export const treeVersion = (entries: IndexEntry[]) => sha256(sortedJson(entries));
 /** Rows describing the current tree, exposed as `e(id, sha)`. */
 type Source = { sql: string; params: unknown[]; guard: string; guardParams: unknown[] };
 const jsonSource = (entries: IndexEntry[]): Source => ({
@@ -61,20 +69,13 @@ export class SearchIndex {
     credentials: { GITHUB_REPOSITORY: string; GITHUB_BRANCH: string; GITHUB_TOKEN: string },
   ) {
     // Rotating a credential never reuses another credential's cached documents. No token is stored in D1.
-    this.scope = crypto.subtle
-      .digest(
-        "SHA-256",
-        new TextEncoder().encode(
-          JSON.stringify([
-            credentials.GITHUB_REPOSITORY,
-            credentials.GITHUB_BRANCH || "main",
-            credentials.GITHUB_TOKEN,
-          ]),
-        ),
-      )
-      .then((hash) =>
-        Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join(""),
-      );
+    this.scope = sha256(
+      JSON.stringify([
+        credentials.GITHUB_REPOSITORY,
+        credentials.GITHUB_BRANCH || "main",
+        credentials.GITHUB_TOKEN,
+      ]),
+    );
   }
   async titles(shas: string[]): Promise<Map<string, string>> {
     if (!shas.length) return new Map();
@@ -93,14 +94,11 @@ export class SearchIndex {
       .all<{ markdown: string }>();
     return results[0]?.markdown;
   }
-  /** Hash of the sorted tree; identifies which tree the `current_docs` rows describe. */
+  /** `treeVersion`, cached; identifies which tree the `current_docs` rows describe. */
   private async version(entries: IndexEntry[]) {
-    const json = entriesJson([...entries].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0)));
+    const json = sortedJson(entries);
     if (this.hashed?.json === json) return this.hashed.version;
-    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
-    const version = Array.from(new Uint8Array(hash), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
+    const version = await sha256(json);
     this.hashed = { json, version };
     return version;
   }

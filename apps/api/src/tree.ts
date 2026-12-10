@@ -8,6 +8,14 @@ import { SingleFlight } from "./single-flight.ts";
 export type Entry = IndexEntry & { size?: number };
 const docPath = new RegExp("^docs/(" + uuid + ")\\.md$");
 const TREE_TTL = 15_000;
+/** A full listing with the ETag GitHub sent for it. */
+export type TreeSnapshot = { etag: string; entries: Entry[] };
+/** Keeps the last listing across Durable Object evictions, so it can still be revalidated. */
+export interface TreeStore {
+  load(): Promise<TreeSnapshot | undefined>;
+  /** Receives only current full listings, in the order they were published. */
+  save(snapshot: TreeSnapshot): void;
+}
 
 /**
  * Sorted documents of the branch's docs/ subtree, revalidated by ETag after a short TTL.
@@ -19,22 +27,31 @@ export function documentTree(
   now: () => number,
   /** Runs after a full (non-304) listing that is still current, before it is published. */
   fetched: (entries: Entry[]) => Promise<unknown>,
+  persisted?: TreeStore,
 ) {
   // Only the docs subtree is listed, so screenshots in assets/ can never make the tree truncate.
   const docsTree = "/git/trees/" + encodeURIComponent(branch + ":docs");
   let tree: { entries: Entry[]; etag?: string; expires: number } | undefined;
   let generation = 0;
+  // The stored snapshot predates this adapter, so it is only a revalidation base, and only once:
+  // after a write it is never consulted again.
+  let restore = persisted !== undefined;
   const loading = new SingleFlight<"tree", Entry[], number>();
   return {
     invalidate() {
       generation++;
       tree = undefined;
+      restore = false;
     },
     async read(): Promise<Entry[]> {
       if (tree && tree.expires > now()) return tree.entries;
       const version = generation;
-      const previous = tree;
       return loading.run("tree", version, async () => {
+        let previous: { entries: Entry[]; etag?: string } | undefined = tree;
+        if (!previous && restore && persisted) {
+          restore = false;
+          previous = await persisted.load().catch(() => undefined);
+        }
         let response: Response | undefined;
         try {
           response = await call(docsTree, {
@@ -64,13 +81,12 @@ export function documentTree(
           if (version === generation) await fetched(entries);
         }
         if (version === generation) {
-          tree = {
-            entries,
-            etag:
-              response?.headers.get("ETag") ??
-              (response?.status === 304 ? previous?.etag : undefined),
-            expires: now() + TREE_TTL,
-          };
+          const etag =
+            response?.headers.get("ETag") ??
+            (response?.status === 304 ? previous?.etag : undefined);
+          tree = { entries, etag, expires: now() + TREE_TTL };
+          // After a 304 there is nothing new to store: the listing was offered when first fetched.
+          if (etag && response?.status !== 304) persisted?.save({ etag, entries });
         }
         return entries;
       });

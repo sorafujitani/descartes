@@ -6,11 +6,17 @@ import { fail, HttpError } from "./repository.ts";
  * One object per notebook scope: tree/title/content caches outlive Worker isolates, and the
  * adapter's write queue serializes every Contents API write to the branch, not just one isolate's.
  * The cron warm runs here too, so it reuses and refreshes the same caches and prune schedule.
+ * The object's storage keeps the tree snapshot and the last complete warm across evictions.
  */
 export class Notebook extends DurableObject<Env> implements GitHubRepository {
   #store?: GitHubRepository;
   get #repository() {
-    return (this.#store ??= github(this.env));
+    const storage = this.ctx.storage;
+    return (this.#store ??= github(this.env, fetch, Date.now, {
+      get: (key) => storage.get(key),
+      // Only cached state is stored, so responses need not wait for the write to be confirmed.
+      put: (key, value) => storage.put(key, value, { allowUnconfirmed: true }),
+    }));
   }
   privateOnly() {
     return this.#repository.privateOnly();

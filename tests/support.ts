@@ -21,5 +21,18 @@ export function answerGraphql(
   }
   return Response.json({ data: { repository } });
 }
+/** Durable Object storage stand-in: values outlive the adapters (object lifetimes) that use it. */
+export function memoryStorage() {
+  const values = new Map<string, unknown>();
+  return {
+    values,
+    async get<T>(key: string) {
+      return structuredClone(values.get(key)) as T | undefined;
+    },
+    async put(key: string, value: unknown) {
+      values.set(key, structuredClone(value));
+    },
+  };
+}
 export const blobLookups = (init: RequestInit | undefined) =>
   Object.keys(JSON.parse(String(init?.body)).variables).filter((key) => /^b\d+$/.test(key));

@@ -1,7 +1,7 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { github, type Env } from "../apps/api/src/github.ts";
-import { answerGraphql, blobLookups, route } from "./support.ts";
+import { github, type Env, type KeyValueStore } from "../apps/api/src/github.ts";
+import { answerGraphql, blobLookups, memoryStorage, route } from "./support.ts";
 import { SqliteD1 } from "./sqlite.ts";
 
 const env: Env = {
@@ -126,6 +126,8 @@ function fixture(
   };
   return {
     store: github({ ...env, ...extra }, send, () => clock),
+    /** A new adapter, as after a Durable Object eviction; `store` stands in for its storage. */
+    fresh: (store?: KeyValueStore) => github({ ...env, ...extra }, send, () => clock, store),
     calls,
     docs,
     send,
@@ -510,4 +512,79 @@ test("a branch without docs/ is an empty notebook, but a missing branch still fa
 
   const missing = github(env, async () => new Response(null, { status: 404 }));
   await assert.rejects(missing.list(0), { status: 404 });
+});
+
+test("an evicted adapter revalidates the stored tree snapshot with a conditional request", async () => {
+  const f = fixture(3);
+  const storage = memoryStorage();
+  await f.fresh(storage).list(0);
+  assert.deepEqual([f.calls.tree, f.calls.conditional], [1, 0]);
+  const evicted = f.fresh(storage);
+  assert.deepEqual(
+    (await evicted.list(0)).items.map((item) => item.title),
+    ["Note 0", "Note 1", "Note 2"],
+  );
+  assert.deepEqual([f.calls.tree, f.calls.conditional], [2, 1]);
+  // A changed tree is listed in full and replaces the stored snapshot.
+  f.externalEdit(idOf(1), "# Changed");
+  f.advance();
+  assert.equal((await evicted.list(0)).items[1].title, "Changed");
+  assert.deepEqual([f.calls.tree, f.calls.conditional], [3, 1]);
+  assert.equal((await f.fresh(storage).list(0)).items[1].title, "Changed");
+  assert.deepEqual([f.calls.tree, f.calls.conditional], [4, 2]);
+});
+
+test("a tree read started before a save never stores its snapshot", async () => {
+  const storage = memoryStorage();
+  let finishOld!: (response: Response) => void;
+  const old = new Promise<Response>((resolve) => {
+    finishOld = resolve;
+  });
+  let requested!: () => void;
+  const oldRequested = new Promise<void>((resolve) => {
+    requested = resolve;
+  });
+  const conditions: (string | null)[] = [];
+  const listing = (sha: string) =>
+    Response.json(
+      { tree: [{ path: `${idOf(1)}.md`, sha, type: "blob" }] },
+      { headers: { ETag: `"${sha}"` } },
+    );
+  const send: typeof fetch = async (input, init) => {
+    if (init?.method === "PUT") return Response.json({ content: { sha: shaOf(2) } });
+    if (String(input).endsWith("/graphql"))
+      return answerGraphql(init, (sha) => (sha === shaOf(1) ? "# Old" : "# New"));
+    conditions.push(new Headers(init?.headers).get("If-None-Match"));
+    if (conditions.length === 1) return listing(shaOf(1));
+    if (conditions.length === 2) {
+      requested();
+      return old;
+    }
+    return listing(shaOf(2));
+  };
+  // An earlier lifetime of the object stored the old tree.
+  await github(env, send, Date.now, storage).list(0);
+  const store = github(env, send, Date.now, storage);
+  const stale = store.list(0);
+  await oldRequested;
+  await store.save(idOf(1), "# New");
+  // After the write, the stored snapshot is not used even as a revalidation base.
+  assert.equal((await store.list(0)).items[0].title, "New");
+  finishOld(listing(shaOf(1)));
+  assert.equal((await stale).items[0].title, "Old");
+  assert.equal((await store.list(0)).items[0].title, "New");
+  assert.deepEqual(conditions, [null, `"${shaOf(1)}"`, null]);
+  // The next lifetime starts from the post-write snapshot, not the stale listing.
+  await github(env, send, Date.now, storage).list(0);
+  assert.equal(conditions.at(-1), `"${shaOf(2)}"`);
+});
+
+test("a tree snapshot too large for one storage value is not stored", async () => {
+  const f = fixture(12_000);
+  const storage = memoryStorage();
+  await f.fresh(storage).get(idOf(0));
+  assert.equal(storage.values.size, 0);
+  const small = fixture(1);
+  await small.fresh(storage).get(idOf(0));
+  assert.equal(storage.values.size, 1);
 });

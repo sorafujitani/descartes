@@ -1,8 +1,9 @@
 import { test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { github, type Env } from "../apps/api/src/github.ts";
+import { createHash } from "node:crypto";
+import { github, type Env, type KeyValueStore } from "../apps/api/src/github.ts";
 import { client } from "../packages/shared/src/index.ts";
-import { answerGraphql, blobLookups, route } from "./support.ts";
+import { answerGraphql, blobLookups, memoryStorage, route } from "./support.ts";
 import { SqliteD1 } from "./sqlite.ts";
 
 const idOf = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -25,7 +26,16 @@ function fixture(db: SqliteD1, count = 65) {
     ]),
   );
   // `blobs`: blobs read (GraphQL lookups and REST); `graphql`: batched GraphQL requests.
-  const counts = { metadata: 0, tree: 0, blobs: 0, graphql: 0, writes: 0, contents: 0 };
+  // `notModified`: tree requests answered 304 for a matching If-None-Match.
+  const counts = {
+    metadata: 0,
+    tree: 0,
+    notModified: 0,
+    blobs: 0,
+    graphql: 0,
+    writes: 0,
+    contents: 0,
+  };
   const send: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.pathname.endsWith("index-fixture")) {
@@ -34,14 +44,18 @@ function fixture(db: SqliteD1, count = 65) {
     }
     if (url.pathname.includes("/git/trees/")) {
       counts.tree++;
-      return Response.json({
-        tree: [...docs].map(([id, doc]) => ({
-          path: `${id}.md`,
-          sha: doc.sha,
-          type: "blob",
-          size: Buffer.byteLength(doc.markdown),
-        })),
-      });
+      const tree = [...docs].map(([id, doc]) => ({
+        path: `${id}.md`,
+        sha: doc.sha,
+        type: "blob",
+        size: Buffer.byteLength(doc.markdown),
+      }));
+      const etag = `"${createHash("sha1").update(JSON.stringify(tree)).digest("hex")}"`;
+      if (new Headers(init?.headers).get("If-None-Match") === etag) {
+        counts.notModified++;
+        return new Response(null, { status: 304, headers: { ETag: etag } });
+      }
+      return Response.json({ tree }, { headers: { ETag: etag } });
     }
     if (url.pathname === "/graphql") {
       counts.graphql++;
@@ -84,9 +98,11 @@ function fixture(db: SqliteD1, count = 65) {
     docs,
     env,
     send,
-    fresh: () => github(env, send, () => clock),
-    advance: () => {
-      clock += 30_001;
+    /** A new adapter, as after a Durable Object eviction; `store` stands in for its storage. */
+    fresh: (store?: KeyValueStore, through: typeof fetch = send) =>
+      github(env, through, () => clock, store),
+    advance: (ms = 30_001) => {
+      clock += ms;
     },
     external: (id: string, markdown: string) => docs.set(id, { sha: shaOf(++revision), markdown }),
   };
@@ -433,6 +449,106 @@ test("a GitHub read failure during indexing returns 502 without disabling the in
     assert.equal(warning.mock.calls.length, 0);
     assert.equal((await apiFor(store).search("needle")).items.length, 3);
     assert.equal(db.sqlite.prepare("SELECT count(*) AS count FROM search_blobs").get()!.count, 3);
+  } finally {
+    warning.mockRestore();
+    db.close();
+  }
+});
+
+test("an unchanged tree after an eviction skips all D1 work and revalidates the tree with 304", async () => {
+  const db = new SqliteD1();
+  try {
+    const f = fixture(db, 5);
+    const storage = memoryStorage();
+    const complete = { documents: 5, indexed: 5, failed: 0, oversized: 0, remaining: 0 };
+    assert.deepEqual(await f.fresh(storage).warm(), complete);
+    const { queries } = db;
+    const { metadata, tree, notModified } = f.counts;
+    f.advance(15 * 60_000);
+    // A new adapter with the same storage is the next cron run after the object was evicted.
+    assert.deepEqual(await f.fresh(storage).warm(), {
+      ...complete,
+      indexed: 0,
+      unchanged: true,
+    });
+    assert.equal(db.queries, queries);
+    assert.equal(f.counts.metadata - metadata, 1); // The privacy check still runs.
+    assert.equal(f.counts.tree - tree, 1);
+    assert.equal(f.counts.notModified - notModified, 1);
+    // A changed tree runs the full warm, which indexes only the changed blob.
+    f.external(idOf(2), "# Edited\nchanged");
+    f.advance(15 * 60_000);
+    const changed = await f.fresh(storage).warm();
+    assert.deepEqual(changed, { ...complete, indexed: 1 });
+    assert.ok(db.queries > queries);
+    assert.equal(db.sqlite.prepare("SELECT count(*) AS count FROM search_blobs").get()!.count, 5);
+    // That run completed the new tree, so the next one is skipped again.
+    f.advance(15 * 60_000);
+    assert.equal((await f.fresh(storage).warm()).unchanged, true);
+  } finally {
+    db.close();
+  }
+});
+
+test("only a complete warm marks the tree, and the mark expires after the safety window", async () => {
+  const db = new SqliteD1();
+  try {
+    const f = fixture(db, 10);
+    const storage = memoryStorage();
+    assert.equal((await f.fresh(storage).warm(4)).remaining, 6);
+    assert.equal(storage.values.has("warmed:v1"), false);
+    // Failed blob reads leave the index incomplete too.
+    const failing: typeof fetch = async (input, init) =>
+      /\/git\/blobs\/|\/graphql$/.test(String(input))
+        ? new Response(null, { status: 502 })
+        : f.send(input, init);
+    assert.deepEqual(await f.fresh(storage, failing).warm(), {
+      documents: 10,
+      indexed: 0,
+      failed: 6,
+      oversized: 0,
+      remaining: 0,
+    });
+    assert.equal(storage.values.has("warmed:v1"), false);
+    assert.equal((await f.fresh(storage).warm()).indexed, 6);
+    assert.equal((await f.fresh(storage).warm()).unchanged, true);
+    // Rows lost outside the adapter stay missing only until the mark expires.
+    db.sqlite.exec(
+      "DELETE FROM search_blobs WHERE rowid IN (SELECT rowid FROM search_blobs LIMIT 2)",
+    );
+    f.advance(6 * 60 * 60_000 - 1);
+    assert.equal((await f.fresh(storage).warm()).unchanged, true);
+    f.advance(1);
+    const repaired = await f.fresh(storage).warm();
+    assert.equal(repaired.unchanged, undefined);
+    assert.equal(repaired.indexed, 2);
+    assert.equal((await f.fresh(storage).warm()).unchanged, true);
+  } finally {
+    db.close();
+  }
+});
+
+test("a failing store degrades warm and list to running without it", async () => {
+  const db = new SqliteD1();
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const f = fixture(db, 3);
+    const broken: KeyValueStore = {
+      get: () => Promise.reject(new Error("storage-secret")),
+      put: () => {
+        throw new Error("storage-secret");
+      },
+    };
+    const report = { documents: 3, indexed: 3, failed: 0, oversized: 0, remaining: 0 };
+    assert.deepEqual(await f.fresh(broken).warm(), report);
+    assert.deepEqual(await f.fresh(broken).warm(), { ...report, indexed: 0 });
+    const store = f.fresh(broken);
+    assert.equal((await store.list(0)).items.length, 3);
+    f.advance();
+    assert.equal((await store.list(0)).items.length, 3);
+    assert.equal(f.counts.notModified, 1); // The in-memory ETag still works.
+    assert.doesNotMatch(JSON.stringify(warning.mock.calls), /storage-secret/);
+    assert.equal(warning.mock.calls.length, 3); // Once per adapter.
   } finally {
     warning.mockRestore();
     db.close();
