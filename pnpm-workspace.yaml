@@ -18,3 +18,4 @@ minimumReleaseAgeExclude:
   - "@cloudflare/runtime-types@0.1.32"
   - "@cloudflare/vite-plugin@2.0.0-rc.3"
   - miniflare@5.20261119.0-beta
+  - hono@5.0.1

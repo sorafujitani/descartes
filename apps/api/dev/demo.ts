@@ -55,9 +55,8 @@ export function memoryStore(): Repository {
   };
 }
 const store = memoryStore();
-const app = createApi<Repository>((req, repository) => {
+export default createApi((req) => {
   if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(req.url).hostname))
     fail(403, "Demo is available only on loopback.");
-  return repository;
+  return store;
 });
-export default { fetch: (req: Request) => app.fetch(req, store) };

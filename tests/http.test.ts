@@ -45,6 +45,29 @@ test("Hono validates cursors, IDs, JSON and write origin, with private error res
   assert.deepEqual(await hidden.json(), { error: "Request failed." });
 });
 
+test("read handlers return JSON and keep private headers for successes and unexpected failures", async () => {
+  const store = memoryStore();
+  const doc = await store.save(crypto.randomUUID(), "# A");
+  const cases = [
+    { path: "docs/" + doc.id, status: 200, body: doc },
+    { path: "search", status: 200, body: { items: [], next: null } },
+    { path: "search?q=A", status: 502, body: { error: "Request failed." } },
+  ];
+  for (const { path, status, body } of cases) {
+    const response = await route(request(path), {
+      ...store,
+      async search() {
+        throw "private error detail";
+      },
+    });
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), body);
+    assert.equal(response.headers.get("Content-Type"), "application/json");
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  }
+});
+
 test("streamed body limits cancel the stream and release its reader", async () => {
   let cancelled = false;
   const stream = new ReadableStream<Uint8Array>({

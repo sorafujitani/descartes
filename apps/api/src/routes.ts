@@ -1,4 +1,5 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { defineHandler, type DefineHandler } from "hono/handler";
 import { titleOf, uuid } from "@descartes/shared";
 import { body, errorResponse, imageType, json } from "./http.ts";
 import { fail, type Repository } from "./repository.ts";
@@ -13,15 +14,30 @@ function cursorOf(raw = "0") {
   return cursor;
 }
 
+type ApiEnv = { Variables: { store: Repository; metrics: RequestMetrics } };
+const defineApiHandler: DefineHandler<ApiEnv, string> = defineHandler;
+
+const searchDocuments = defineApiHandler(async (c: Context<ApiEnv>) => {
+  const query = (c.req.query("q") ?? "").trim();
+  if (query.length > 200) fail(400, "Search query is too long.");
+  const cursor = cursorOf(c.req.query("cursor"));
+  return query
+    ? c.var.metrics.measure("search", () => c.var.store.search(query, cursor))
+    : { items: [], next: null };
+});
+
+const readDocument = defineApiHandler(async (c: Context<ApiEnv, "/api/docs/:id">) => {
+  const id = c.req.param("id");
+  if (!validId.test(id)) fail(404, "Not found.");
+  return c.var.metrics.measure("read", () => c.var.store.get(id));
+});
+
 /** The resolver is the only environment-specific part; demo and production use identical routes. */
 export function createApi<Bindings extends object>(
   resolve: (req: Request, env: Bindings) => Promise<Repository> | Repository,
   options: { report?: (report: RequestReport) => void } = {},
 ) {
-  const app = new Hono<{
-    Bindings: Bindings;
-    Variables: { store: Repository; metrics: RequestMetrics };
-  }>({ strict: true });
+  const app = new Hono<ApiEnv & { Bindings: Bindings }>({ strict: true });
   app.onError(errorResponse);
   app.use("*", async (c, next) => {
     const metrics = new RequestMetrics();
@@ -101,21 +117,8 @@ export function createApi<Bindings extends object>(
       headers: { ...headers, "Content-Type": "application/json" },
     });
   });
-  app.get("/api/search", async (c) => {
-    const query = (c.req.query("q") ?? "").trim();
-    if (query.length > 200) fail(400, "Search query is too long.");
-    const cursor = cursorOf(c.req.query("cursor"));
-    return json(
-      query
-        ? await c.get("metrics").measure("search", () => c.get("store").search(query, cursor))
-        : { items: [], next: null },
-    );
-  });
-  app.get("/api/docs/:id", async (c) => {
-    const id = c.req.param("id");
-    if (!validId.test(id)) fail(404, "Not found.");
-    return json(await c.get("metrics").measure("read", () => c.get("store").get(id)));
-  });
+  app.get("/api/search", searchDocuments);
+  app.get("/api/docs/:id", readDocument);
   async function save(req: Request, store: Repository, id?: string) {
     if (id && !validId.test(id)) fail(404, "Not found.");
     const bytes = await body(req, 768 * 1024);
