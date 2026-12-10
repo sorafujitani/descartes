@@ -9,8 +9,18 @@ export const blank = "# ";
  * the maximum delay. Every save is a Git commit, and GitHub limits content-creating requests
  * (roughly 80 per minute and 500 per hour), so saves are coalesced instead of sent per keystroke.
  */
-export const autosaveTiming = { idle: 4_000, max: 45_000, retry: 30_000 };
+export const autosaveTiming = { idle: 4_000, max: 45_000, retry: 30_000, verify: 5_000 };
 const untitled = "1行目に「# タイトル」を入力してください。";
+
+type Writing = {
+  draft: string;
+  again: boolean;
+  /** The next request must outlive the page, which is being hidden or closed. */
+  keepalive: boolean;
+  /** Ends a wait for the cached copy's check, so a save for a page being left is sent at once. */
+  hurry: () => void;
+  promise: Promise<boolean>;
+};
 
 /**
  * Saving the open note: the autosave timers, explicit ⌘S saves, and saves when the page is left.
@@ -42,14 +52,19 @@ export function useAutosave({
   setError: Dispatch<SetStateAction<string>>;
   /** Called for every acknowledged save, also when another document is shown by then. */
   onSaved: (doc: Document) => void;
-  /** Pending while the shown note's cached copy is being checked; saves start after it settles. */
+  /**
+   * Pending while the shown note's cached copy is being checked. Saves wait for it, but at most
+   * `autosaveTiming.verify`, and a save for a page being left does not wait at all.
+   */
   verifying: () => Promise<void> | undefined;
 }) {
   /** Incremented whenever another document is shown, so late save responses cannot apply to it. */
   const session = useRef(0);
   /** A conflict stops autosave until an explicit save succeeds or another document is opened. */
   const pausedRef = useRef(false);
-  const writing = useRef<{ draft: string; again: boolean; promise: Promise<boolean> } | null>(null);
+  const writing = useRef<Writing | null>(null);
+  /** A check that outlasted the wait bound; later saves do not wait for it again. */
+  const abandoned = useRef<Promise<void>>(undefined);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const dirtySince = useRef<number | null>(null);
   const unsaved = () => latestText.current !== (currentRef.current?.markdown ?? blank);
@@ -60,24 +75,48 @@ export function useAutosave({
   /**
    * Saves the latest text with one request at a time, each based on the SHA acknowledged by the
    * previous one. A call while a save is in flight joins it and, if the text has changed since that
-   * save started, queues exactly one more save of the newest text. Resolves `false` on failure.
+   * save started, queues exactly one more save of the newest text. A keepalive call also makes
+   * the next request a keepalive one and ends a wait for the cached copy's check. Resolves `false`
+   * on failure.
    */
   function flush(keepalive = false): Promise<boolean> {
     const active = writing.current;
     if (active) {
       if (latestText.current !== active.draft) active.again = true;
+      if (keepalive) {
+        active.keepalive = true;
+        active.hurry();
+      }
       return active.promise;
     }
     if (!unsaved()) return Promise.resolve(true);
-    const state = { draft: latestText.current, again: false, promise: Promise.resolve(true) };
+    let hurry!: () => void;
+    const hurried = new Promise<void>((resolve) => (hurry = resolve));
+    const state: Writing = {
+      draft: latestText.current,
+      again: false,
+      keepalive,
+      hurry,
+      promise: Promise.resolve(true),
+    };
     writing.current = state;
     state.promise = (async () => {
       let owner = session.current;
       try {
-        // A cached copy's SHA may be outdated; save only on a confirmed (or uncheckable) version.
+        // A cached copy's SHA may be outdated, so saves wait briefly for the server's version. A
+        // save for a page being left, or one after a check that hangs, uses the cached SHA: the
+        // server rejects an outdated one as a conflict.
         const pending = verifying();
-        if (pending) {
-          await pending;
+        if (pending && !state.keepalive && pending !== abandoned.current) {
+          let bound: ReturnType<typeof setTimeout> | undefined;
+          const late = new Promise<"late">((resolve) => {
+            bound = setTimeout(() => resolve("late"), autosaveTiming.verify);
+          });
+          if ((await Promise.race([pending, hurried, late])) === "late")
+            abandoned.current = pending;
+          clearTimeout(bound);
+          // The answer showed the text is based on an outdated version; that save would conflict.
+          if (pausedRef.current) return false;
           owner = session.current;
         }
         while (true) {
@@ -87,8 +126,9 @@ export function useAutosave({
           if (!titleOf(draft)) return false;
           state.draft = draft;
           state.again = false;
-          const doc = await api.save(draft, base, { keepalive });
-          keepalive = false;
+          const options = { keepalive: state.keepalive };
+          state.keepalive = false;
+          const doc = await api.save(draft, base, options);
           upsert(doc);
           onSaved(doc);
           rememberNote(doc.id);
@@ -127,8 +167,9 @@ export function useAutosave({
   /** Saves quietly when allowed; untitled drafts and paused (conflicting) notes are left alone. */
   function autosave(keepalive = false) {
     dirtySince.current = null;
-    if (pausedRef.current || operation.current || !unsaved()) return;
-    if (!titleOf(latestText.current)) return;
+    if (pausedRef.current || !unsaved() || !titleOf(latestText.current)) return;
+    // A page being left still hurries a save in flight, also one a switch is waiting for.
+    if (operation.current && !(keepalive && writing.current)) return;
     void flush(keepalive);
   }
   const autosaveRef = useRef(autosave);
@@ -142,6 +183,11 @@ export function useAutosave({
     }
     pausedRef.current = false;
     await flush();
+  }
+  /** Stops autosave as a conflict does, until an explicit save succeeds or another note is opened. */
+  function pause(message: string) {
+    pausedRef.current = true;
+    setError(message);
   }
   /** Another document is shown: drop late responses for the old one and resume autosave. */
   function startSession() {
@@ -188,5 +234,5 @@ export function useAutosave({
       clearTimeout(timer.current);
     };
   }, []);
-  return { flush, save, unsaved, startSession };
+  return { flush, save, unsaved, startSession, pause };
 }

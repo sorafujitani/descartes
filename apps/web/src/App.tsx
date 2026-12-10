@@ -20,6 +20,8 @@ export { autosaveTiming } from "./useAutosave";
 const defaultId = new URLSearchParams(location.search).get("doc");
 const defaultApi = client(location.origin);
 const isMissing = (error: unknown) => error instanceof ApiError && error.status === 404;
+const outdatedCopy =
+  "このノートは別の場所で更新されています。入力した内容は残したまま自動保存を止めています。内容を控えてから開き直してください。";
 /** A note deleted elsewhere is neither served from the device nor reopened at start. */
 function forgetDeleted(id: string) {
   uncacheNote(id);
@@ -104,7 +106,7 @@ export function App({
     return () => controller.abort();
   }, []);
   const { prefetch, load, forget } = usePrefetch(api, currentRef);
-  const { flush, save, unsaved, startSession } = useAutosave({
+  const { flush, save, unsaved, startSession, pause } = useAutosave({
     api,
     upsert,
     text,
@@ -160,9 +162,10 @@ export function App({
     }
   }, []);
   /**
-   * Checks a note shown from the device cache. Saves wait for the answer, so they are never based
-   * on an unconfirmed SHA; if the server cannot be reached they use the cached SHA, which the
-   * server still checks. Answers for a note that is no longer shown change nothing on screen.
+   * Checks a note shown from the device cache. Saves wait briefly for the answer, so they are
+   * rarely based on an unconfirmed SHA; a save for a page being left, or one after a slow or failed
+   * check, uses the cached SHA, which the server still checks. Answers for a note that is no longer
+   * shown change nothing on screen.
    */
   function revalidate(shown: Document, fresh: Promise<Document>, report: boolean) {
     const session = shownSession.current;
@@ -171,10 +174,14 @@ export function App({
         (doc) => {
           // A late answer may predate a later save of this note; only the shown note's is current.
           if (session !== shownSession.current) return;
+          // A save acknowledged first is newer than this answer, on screen and on the device.
+          if (currentRef.current?.sha !== shown.sha) return;
           cacheNote(doc);
+          if (doc.sha === shown.sha) return;
           // Unedited: show the newer version in a new session, so undo cannot return to the old one.
-          if (doc.sha !== shown.sha && latestText.current === shown.markdown) show(doc);
-          // Edited: keep the text on its cached base; the server rejects saving it as a conflict.
+          if (latestText.current === shown.markdown) show(doc);
+          // Edited: keep the text on its cached base, so saving it would conflict; say so now.
+          else pause(outdatedCopy);
         },
         (error) => {
           if (!isMissing(error)) return;
