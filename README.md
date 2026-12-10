@@ -109,4 +109,13 @@ Use the notebook URL without a path. Run `chmod 600 ~/.config/descartes/desktop-
 | `pnpm test:production` | Test the production build locally   |
 | `pnpm test:macos`      | Run Swift and embedded editor tests |
 
+To inspect routes or send a request to the in-memory demo without starting a server, run from the repository root:
+
+```sh
+npx @hono/cli@1.0.0 routes apps/api/dev/demo.ts
+npx @hono/cli@1.0.0 request /api/search apps/api/dev/demo.ts --runtime node --no-bindings
+```
+
+Run `node scripts/bench-api.mjs` from the repository root to measure API request time with stubbed storage and no network. Run it several times on the same machine when comparing branches; it does not measure Cloudflare or GitHub latency.
+
 See the [Storybook guide](apps/web/.storybook/README.md) for browser test setup. For changes to editing behavior, add a case to [`tests/fixtures/editing-scenarios.json`](tests/fixtures/editing-scenarios.json).
