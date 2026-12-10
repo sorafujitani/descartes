@@ -45,7 +45,7 @@ open -n apps/macos/dist/Descartes.app --args --demo
 
 ## Self-host
 
-A Cloudflare Worker serves the web app and API. GitHub holds the original notes and images. D1 stores a copy for full-text search; title search and editing still work without D1.
+A Cloudflare Worker serves the web app and API. GitHub holds the original notes and images. A Durable Object keeps a copy in its own SQLite storage for full-text search. The first searches after a deployment fill it from GitHub, and an hourly cron job picks up edits made outside the app.
 
 ### Configure access
 
@@ -57,19 +57,7 @@ Never commit `.dev.vars` or put the GitHub token in either client. If your notes
 
 ### Deploy the Worker
 
-From `apps/web`, run `pnpm exec cf auth login`. Use `pnpm exec cf d1 list` to find the `descartes-search` database. If it does not exist, create it in the intended account and region:
-
-```sh
-pnpm exec cf d1 create --name descartes-search --read-replication-mode disabled
-```
-
-Apply the migrations using the database UUID, not its name:
-
-```sh
-pnpm exec cf d1 migrations apply <database-uuid> --dir ../api/migrations
-```
-
-From the repository root, run the first deployment:
+From `apps/web`, run `pnpm exec cf auth login`. From the repository root, run the first deployment:
 
 ```sh
 pnpm --filter @descartes/web install:browser
@@ -77,6 +65,8 @@ pnpm run deploy --secrets-file .dev.vars
 ```
 
 For later deployments, run `pnpm run deploy` to keep the existing secrets. This command runs the deployment checks first. Use `pnpm deploy:check` for a dry run and `pnpm verify:deploy` to check the deployed build with your Mac Access credentials. Only serve the app behind Cloudflare Access.
+
+Earlier versions kept the search index in a D1 database named `descartes-search`. The Worker no longer uses it. After you confirm that search works on the new deployment, you can delete it yourself: find its UUID with `pnpm exec cf d1 list`, then run `pnpm exec cf d1 delete <database-uuid>` from `apps/web`.
 
 ### Connect the Mac app
 

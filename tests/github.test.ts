@@ -1,8 +1,9 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { github, type Env, type KeyValueStore } from "../apps/api/src/github.ts";
-import { answerGraphql, blobLookups, memoryStorage, route } from "./support.ts";
-import { SqliteD1 } from "./sqlite.ts";
+import { createHash } from "node:crypto";
+import { github, type Env, type NotebookStorage } from "../apps/api/src/github.ts";
+import { answerGraphql, blobLookups, route } from "./support.ts";
+import { SqliteStorage } from "./sqlite.ts";
 
 const env: Env = {
   GITHUB_REPOSITORY: "u/notebook",
@@ -17,7 +18,7 @@ type Doc = { sha: string; markdown: string; size?: number; graphql?: "binary" | 
 function fixture(
   count: number,
   docOf: (i: number) => Partial<Doc> = () => ({}),
-  extra: Partial<Env> = {},
+  storage?: NotebookStorage,
 ) {
   let clock = 0,
     revision = 0,
@@ -35,6 +36,8 @@ function fixture(
     metadata: 0,
     conditional: 0,
   };
+  // If-None-Match of each tree request.
+  const conditions: (string | null)[] = [];
   const docs = new Map<string, Doc>(
     Array.from({ length: count }, (_, i) => [
       idOf(i),
@@ -75,22 +78,21 @@ function fixture(
     }
     if (url.pathname.includes("/git/trees/")) {
       calls.tree++;
-      const etag = `"${revision}"`;
-      if (new Headers(init?.headers).get("If-None-Match") === etag) {
+      const tree = [...docs].map(([id, doc]) => ({
+        path: `${id}.md`,
+        type: "blob",
+        sha: doc.sha,
+        size: doc.size,
+      }));
+      // Like GitHub, equal listings have equal ETags, also after a revert.
+      const etag = `"${createHash("sha1").update(JSON.stringify(tree)).digest("hex")}"`;
+      const condition = new Headers(init?.headers).get("If-None-Match");
+      conditions.push(condition);
+      if (condition === etag) {
         calls.conditional++;
         return new Response(null, { status: 304, headers: { ETag: etag } });
       }
-      return Response.json(
-        {
-          tree: [...docs].map(([id, doc]) => ({
-            path: `${id}.md`,
-            type: "blob",
-            sha: doc.sha,
-            size: doc.size,
-          })),
-        },
-        { headers: { ETag: etag } },
-      );
+      return Response.json({ tree }, { headers: { ETag: etag } });
     }
     if (url.pathname.includes("/git/blobs/")) {
       calls.blob++;
@@ -125,10 +127,11 @@ function fixture(
     });
   };
   return {
-    store: github({ ...env, ...extra }, send, () => clock),
-    /** A new adapter, as after a Durable Object eviction; `store` stands in for its storage. */
-    fresh: (store?: KeyValueStore) => github({ ...env, ...extra }, send, () => clock, store),
+    store: github(env, send, () => clock, storage),
+    /** A new adapter, as after a Durable Object eviction; `storage` stands in for its storage. */
+    fresh: (store = storage) => github(env, send, () => clock, store),
     calls,
+    conditions,
     docs,
     send,
     githubRequests,
@@ -178,7 +181,7 @@ test("very large notebooks are paged by document count with few subrequests per 
     assert.ok(f.githubRequests() - before <= 7);
     cursor = page.next;
   } while (cursor !== null);
-  assert.deepEqual(sizes, [500, 500, 201]);
+  assert.deepEqual(sizes, [200, 200, 200, 200, 200, 200, 1]);
   assert.equal(f.calls.lookups, 1201);
   assert.equal(f.calls.graphql, 13);
 });
@@ -192,7 +195,7 @@ test("concurrent cold lists coalesce tree and blob reads", async () => {
   assert.equal(f.calls.lookups, 32);
 });
 
-test("save invalidates tree immediately and seeds the title cache", async () => {
+test("save updates the tree snapshot in place and seeds the title cache", async () => {
   const f = fixture(1);
   const before = await f.store.get(idOf(0));
   await f.store.list(0);
@@ -202,10 +205,56 @@ test("save invalidates tree immediately and seeds the title cache", async () => 
   assert.notEqual(saved.sha, before.sha);
   const after = await f.store.list(0);
   assert.deepEqual(after.items, [{ id: saved.id, title: "Renamed" }]);
-  assert.equal(f.calls.tree, 2);
+  assert.deepEqual(await f.store.get(saved.id), saved);
+  assert.equal(f.calls.tree, 1);
   assert.equal(f.calls.blob, 1);
+  // A conflict means the snapshot may be stale, so it is listed again.
   await assert.rejects(f.store.save(before.id, "# stale", before.sha), { status: 409 });
   assert.equal((await f.store.get(before.id)).markdown, saved.markdown);
+  assert.equal(f.calls.tree, 2);
+});
+
+test("created and saved notes join the snapshot without a listing, and the next revalidation is a full read", async () => {
+  const storage = new SqliteStorage();
+  try {
+    const f = fixture(2, () => ({}), storage);
+    await f.store.list(0);
+    const saved = await f.store.save(idOf(1), "# Edited\nbody", shaOf(2));
+    const created = await f.store.save(idOf(0x10), "# Created\nbody");
+    assert.deepEqual(
+      (await f.store.list(0)).items.map((item) => item.title),
+      ["Note 0", "Edited", "Created"],
+    );
+    assert.equal((await f.store.search("body")).items.length, 2);
+    assert.deepEqual([f.calls.tree, f.calls.blob, f.calls.lookups], [1, 0, 2]);
+    // The stored snapshot is the updated one, without an ETag.
+    assert.deepEqual(
+      storage.sqlite
+        .prepare("SELECT id, sha FROM tree_entries ORDER BY id")
+        .all()
+        .map((row) => ({ ...row })),
+      [
+        { id: idOf(0), sha: shaOf(1) },
+        { id: idOf(1), sha: saved.sha },
+        { id: idOf(0x10), sha: created.sha },
+      ],
+    );
+    // An external revert restores the listing the first ETag described: a conditional request
+    // would get a 304 and keep the reverted edit.
+    f.docs.set(idOf(1), { sha: shaOf(2), markdown: "# Note 1\n本文 1 performance" });
+    f.docs.delete(idOf(0x10));
+    f.advance();
+    assert.deepEqual(
+      (await f.store.list(0)).items.map((item) => item.title),
+      ["Note 0", "Note 1"],
+    );
+    assert.deepEqual(f.conditions, [null, null]);
+    // That full listing has an ETag again, so an evicted adapter revalidates it.
+    assert.equal((await f.fresh().list(0)).items.length, 2);
+    assert.equal(f.calls.conditional, 1);
+  } finally {
+    storage.close();
+  }
 });
 
 test("opening a listed document reuses the tree SHA and cached body without the Contents API", async () => {
@@ -295,18 +344,25 @@ test("binary, truncated and oversized blobs fall back to the REST blob endpoint"
             ? { markdown: "\uFEFF# BOM title\nbody" }
             : {},
   );
-  const page = await f.store.list(0);
-  assert.deepEqual(
-    page.items.map((item) => item.title),
-    ["Note 0", "Note 1", "Note 2", "Big", "BOM title", "Note 5"],
-  );
-  assert.equal(f.calls.graphql, 1);
+  const titles = async () => {
+    const items = [];
+    let cursor: number | null = 0;
+    do {
+      const page = await f.store.list(cursor);
+      items.push(...page.items.map((item) => item.title));
+      cursor = page.next;
+    } while (cursor !== null);
+    return items;
+  };
+  // The oversized blob exceeds PAGE_BYTES too, so it is read alone on the second page.
+  assert.deepEqual(await titles(), ["Note 0", "Note 1", "Note 2", "Big", "BOM title", "Note 5"]);
+  assert.equal(f.calls.graphql, 2);
   assert.equal(f.calls.lookups, 5); // The oversized blob is never requested through GraphQL.
   assert.equal(f.calls.blob, 3);
   // Known fallbacks go straight to REST after the tree changes.
   f.externalEdit(idOf(5), "# Changed");
   f.advance();
-  await f.store.list(0);
+  await titles();
   assert.equal(f.calls.blob, 3);
   assert.equal(f.calls.lookups, 6);
 });
@@ -352,7 +408,7 @@ test("a tree request started before a save cannot repopulate the invalidated sna
   assert.equal(trees, 2);
 });
 
-test("full-text search without a D1 index is unavailable instead of scanning GitHub", async () => {
+test("full-text search without index storage is unavailable instead of scanning GitHub", async () => {
   const f = fixture(130);
   await assert.rejects(f.store.search("performance"), {
     status: 503,
@@ -363,26 +419,26 @@ test("full-text search without a D1 index is unavailable instead of scanning Git
 });
 
 test("cold indexed search stays within a per-request subrequest budget with many REST fallbacks", async () => {
-  const db = new SqliteD1();
+  const storage = new SqliteStorage();
   try {
-    // Every tenth blob needs a REST fallback, which ends pages at the budget instead of PAGE_DOCS.
+    // Every fourth blob needs a REST fallback, which ends pages at the budget instead of PAGE_DOCS.
     const f = fixture(
       1200,
       (i) => ({
-        graphql: i % 10 === 5 ? "binary" : undefined,
+        graphql: i % 4 === 1 ? "binary" : undefined,
         markdown: `# Note ${i}\nterm-${i} performance`,
       }),
-      { SEARCH_DB: db },
+      storage,
     );
     let cursor: number | null = 0;
     let pages = 0;
     let last;
     do {
-      const before = f.githubRequests() + db.roundTrips;
+      const before = f.githubRequests();
       await f.store.privateOnly();
       const page = await f.store.search("term-1195", cursor);
-      // 50 minus Access JWKS, which the adapter never sees; D1 index writes share the budget.
-      assert.ok(f.githubRequests() + db.roundTrips - before <= 49);
+      // 50 minus Access JWKS, which the adapter never sees; SQLite costs no subrequest.
+      assert.ok(f.githubRequests() - before <= 49);
       assert.ok(page.next === null || page.next > (cursor ?? 0));
       last = page;
       cursor = page.next;
@@ -393,12 +449,12 @@ test("cold indexed search stays within a per-request subrequest budget with many
       last.items.map((item) => item.title),
       ["Note 1195"],
     );
-    // Each fallback also reserves a whole D1 write batch, so pages are smaller than without D1.
-    assert.ok(pages <= 6);
-    assert.equal(f.calls.blob, 120);
+    assert.equal(pages, 7); // One more than PAGE_DOCS alone would need.
+    assert.equal(f.calls.lookups, 1200);
+    assert.equal(f.calls.blob, 300);
     assert.ok(f.maxActive() <= 6);
   } finally {
-    db.close();
+    storage.close();
   }
 });
 
@@ -515,8 +571,8 @@ test("a branch without docs/ is an empty notebook, but a missing branch still fa
 });
 
 test("an evicted adapter revalidates the stored tree snapshot with a conditional request", async () => {
+  const storage = new SqliteStorage();
   const f = fixture(3);
-  const storage = memoryStorage();
   await f.fresh(storage).list(0);
   assert.deepEqual([f.calls.tree, f.calls.conditional], [1, 0]);
   const evicted = f.fresh(storage);
@@ -532,10 +588,13 @@ test("an evicted adapter revalidates the stored tree snapshot with a conditional
   assert.deepEqual([f.calls.tree, f.calls.conditional], [3, 1]);
   assert.equal((await f.fresh(storage).list(0)).items[1].title, "Changed");
   assert.deepEqual([f.calls.tree, f.calls.conditional], [4, 2]);
+  // Titles came from the stored index: only the changed note was read.
+  assert.equal(f.calls.lookups, 4);
+  storage.close();
 });
 
 test("a tree read started before a save never stores its snapshot", async () => {
-  const storage = memoryStorage();
+  const storage = new SqliteStorage();
   let finishOld!: (response: Response) => void;
   const old = new Promise<Response>((resolve) => {
     finishOld = resolve;
@@ -577,14 +636,31 @@ test("a tree read started before a save never stores its snapshot", async () => 
   // The next lifetime starts from the post-write snapshot, not the stale listing.
   await github(env, send, Date.now, storage).list(0);
   assert.equal(conditions.at(-1), `"${shaOf(2)}"`);
+  storage.close();
 });
 
-test("a tree snapshot too large for one storage value is not stored", async () => {
-  const f = fixture(12_000);
-  const storage = memoryStorage();
-  await f.fresh(storage).get(idOf(0));
-  assert.equal(storage.values.size, 0);
-  const small = fixture(1);
-  await small.fresh(storage).get(idOf(0));
-  assert.equal(storage.values.size, 1);
+test("a large tree snapshot is stored as rows and revalidated after an eviction", async () => {
+  const storage = new SqliteStorage();
+  try {
+    const f = fixture(12_000);
+    await f.fresh(storage).get(idOf(0));
+    assert.equal(storage.count("tree_entries"), 12_000);
+    // A cold object opens the stored note from SQLite after a 304, without blob reads.
+    assert.equal((await f.fresh(storage).get(idOf(0))).title, "Note 0");
+    assert.deepEqual([f.calls.tree, f.calls.conditional, f.calls.blob], [2, 1, 1]);
+  } finally {
+    storage.close();
+  }
+});
+
+test("an asset upload keeps the tree snapshot", async () => {
+  const f = fixture(1);
+  const send = f.send;
+  const store = github(env, async (input, init) =>
+    init?.method === "PUT" ? Response.json({ content: { sha: shaOf(99) } }) : send(input, init),
+  );
+  await store.list(0);
+  await store.attach(`${idOf(5)}.png`, new Uint8Array([1]));
+  await store.list(0);
+  assert.equal(f.calls.tree, 1);
 });

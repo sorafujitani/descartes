@@ -9,8 +9,8 @@ import {
 } from "../apps/api/src/notebook.ts";
 import worker from "../apps/api/src/index.ts";
 import { createApi } from "../apps/api/src/routes.ts";
-import { answerGraphql, blobLookups, memoryStorage } from "./support.ts";
-import { SqliteD1 } from "./sqlite.ts";
+import { answerGraphql, blobLookups } from "./support.ts";
+import { SqliteStorage } from "./sqlite.ts";
 
 const id = "00000000-0000-0000-0000-000000000001";
 const image = "00000000-0000-0000-0000-000000000002.png";
@@ -43,7 +43,7 @@ function namespace(objectEnv: WorkerEnv) {
   const names: string[] = [];
   const objects = new Map<string, Notebook>();
   // Storage outlives the in-memory object, which `evict` discards like the runtime does.
-  const storages = new Map<string, ReturnType<typeof memoryStorage>>();
+  const storages = new Map<string, SqliteStorage>();
   const fake: NotebookNamespace = {
     idFromName: (name) => {
       names.push(name);
@@ -51,13 +51,20 @@ function namespace(objectEnv: WorkerEnv) {
     },
     get: (key) => {
       const name = key as unknown as string;
-      if (!storages.has(name)) storages.set(name, memoryStorage());
+      if (!storages.has(name)) storages.set(name, new SqliteStorage());
       if (!objects.has(name))
         objects.set(name, new Notebook({ storage: storages.get(name)! }, objectEnv));
       return rpc(objects.get(name)!);
     },
   };
-  return { fake, names, objects, evict: () => objects.clear() };
+  return {
+    fake,
+    names,
+    objects,
+    storages,
+    evict: () => objects.clear(),
+    close: () => storages.forEach((storage) => storage.close()),
+  };
 }
 
 /** GitHub stand-in on globalThis.fetch, which the object's adapter uses. */
@@ -96,9 +103,8 @@ function githubFetch() {
 
 test("requests share one Durable Object adapter per notebook scope", async () => {
   const github = githubFetch();
-  const db = new SqliteD1();
+  const { fake, names, objects, close } = namespace(env);
   try {
-    const { fake, names, objects } = namespace({ ...env, SEARCH_DB: db });
     const scoped = { ...env, NOTEBOOK: fake };
     const app = createApi<WorkerEnv>((_req, bindings) => notebookFor(bindings));
     const list = await app.fetch(new Request("https://app.test/api/docs"), scoped);
@@ -121,20 +127,21 @@ test("requests share one Durable Object adapter per notebook scope", async () =>
     assert.equal(new Set(names).size, 2);
   } finally {
     github.restore();
-    db.close();
+    close();
   }
 });
 
 test("the cron warm runs in the notebook's Durable Object and shares its caches", async () => {
   const github = githubFetch();
-  const db = new SqliteD1();
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  const { fake, objects, storages, evict, close } = namespace(env);
   try {
-    const { fake, objects, evict } = namespace({ ...env, SEARCH_DB: db });
-    const scoped = { ...env, SEARCH_DB: db, NOTEBOOK: fake };
+    const scoped = { ...env, NOTEBOOK: fake };
     await worker.scheduled({}, scoped);
     assert.equal(objects.size, 1);
-    assert.deepEqual(github.calls, { tree: 1, notModified: 0, lookups: 0, graphql: 0, blob: 1 });
+    // Blobs are read in GraphQL batches, into the object's own SQLite.
+    assert.deepEqual(github.calls, { tree: 1, notModified: 0, lookups: 1, graphql: 1, blob: 0 });
+    assert.equal([...storages.values()][0].count("blobs"), 1);
     const report = JSON.parse(String(info.mock.calls[0][0]));
     assert.equal(report.status, "ok");
     assert.equal(report.indexed, 1);
@@ -142,27 +149,25 @@ test("the cron warm runs in the notebook's Durable Object and shares its caches"
     const app = createApi<WorkerEnv>((_req, bindings) => notebookFor(bindings));
     const list = await app.fetch(new Request("https://app.test/api/docs"), scoped);
     assert.deepEqual(await list.json(), { items: [{ id, title: "共有" }], next: null });
-    assert.deepEqual(github.calls, { tree: 1, notModified: 0, lookups: 0, graphql: 0, blob: 1 });
+    assert.deepEqual(github.calls, { tree: 1, notModified: 0, lookups: 1, graphql: 1, blob: 0 });
     assert.equal(objects.size, 1);
 
-    // After an eviction, an unchanged tree costs a 304 and no D1 query, and the log says so.
+    // After an eviction, an unchanged tree costs a 304 and no index work, and the log says so.
     evict();
-    const queries = db.queries;
     await worker.scheduled({}, scoped);
-    assert.equal(db.queries, queries);
-    assert.deepEqual(github.calls, { tree: 2, notModified: 1, lookups: 0, graphql: 0, blob: 1 });
+    assert.deepEqual(github.calls, { tree: 2, notModified: 1, lookups: 1, graphql: 1, blob: 0 });
     const unchanged = JSON.parse(String(info.mock.calls[1][0]));
     assert.equal(unchanged.status, "ok");
     assert.equal(unchanged.unchanged, true);
     assert.doesNotMatch(String(info.mock.calls[1][0]), new RegExp(id + "|" + sha + "|共有"));
 
-    // Without the object binding (or the index) the cron run is skipped.
-    await worker.scheduled({}, { ...env, SEARCH_DB: db });
+    // Without the object binding the cron run is skipped.
+    await worker.scheduled({}, env);
     assert.equal(JSON.parse(String(info.mock.calls[2][0])).status, "skipped");
   } finally {
     info.mockRestore();
     github.restore();
-    db.close();
+    close();
   }
 });
 

@@ -7,8 +7,9 @@ export default defineConfig(({ mode }) => ({
     compatibilityDate: "2026-05-01",
     entrypoint: mode === "demo" ? demo : entrypoint,
     previewUrls: false,
-    // Keeps the D1 search index warm after external Git edits; webhooks cannot pass Access.
-    triggers: mode === "demo" ? [] : [triggers.scheduled({ schedule: "*/15 * * * *" })],
+    // Indexes external Git edits ahead of searches, which also index whatever is missing;
+    // webhooks cannot pass Access.
+    triggers: mode === "demo" ? [] : [triggers.scheduled({ schedule: "0 * * * *" })],
     observability: {
       enabled: true,
       headSamplingRate: 1,
@@ -28,7 +29,6 @@ export default defineConfig(({ mode }) => ({
             GITHUB_TOKEN: bindings.secret(),
             ACCESS_ISSUER: bindings.secret(),
             ACCESS_AUD: bindings.secret(),
-            SEARCH_DB: bindings.d1({ name: "descartes-search" }),
             NOTEBOOK: bindings.durableObject({ worker: "descartes", exportName: "Notebook" }),
           },
   },
