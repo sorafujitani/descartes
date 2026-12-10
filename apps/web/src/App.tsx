@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { NotePalette, recentNotes, rememberNote } from "./NotePalette";
+import { NotePalette, forgetNote, recentNotes, rememberNote } from "./NotePalette";
 import { NoteView, type NoteViewHandle } from "./NoteView";
 import { EditToolbar } from "./EditToolbar";
 import { useAutosave, blank } from "./useAutosave";
 import { useDocuments } from "./useDocuments";
 import { usePrefetch } from "./usePrefetch";
 import { useShortcuts } from "./useShortcuts";
+import { cacheNote, cachedNote, uncacheNote } from "./noteCache";
 import {
+  ApiError,
   client,
   messageOf,
   shortcutHelp,
@@ -17,6 +19,27 @@ import {
 export { autosaveTiming } from "./useAutosave";
 const defaultId = new URLSearchParams(location.search).get("doc");
 const defaultApi = client(location.origin);
+const isMissing = (error: unknown) => error instanceof ApiError && error.status === 404;
+const outdatedCopy =
+  "このノートは別の場所で更新されています。入力した内容は残したまま自動保存を止めています。内容を控えてから開き直してください。";
+/** A note deleted elsewhere is neither served from the device nor reopened at start. */
+function forgetDeleted(id: string) {
+  uncacheNote(id);
+  forgetNote(id);
+}
+/** Every copy read from the server becomes the device copy. */
+function fetched(doc: Promise<Document>, id: string) {
+  return doc.then(
+    (fresh) => {
+      cacheNote(fresh);
+      return fresh;
+    },
+    (error) => {
+      if (isMissing(error)) forgetDeleted(id);
+      throw error;
+    },
+  );
+}
 export function App({
   api = defaultApi,
   initialId: requestedId,
@@ -28,13 +51,14 @@ export function App({
   const [initialId] = useState(() =>
     requestedId !== undefined ? requestedId : (defaultId ?? recentNotes()[0] ?? null),
   );
+  const [cached] = useState(() => (initialId ? cachedNote(initialId) : undefined));
   const { docs, loading: listing, error: listError, revision, upsert } = useDocuments(api);
-  const [current, setCurrent] = useState<Document>(),
-    [text, setText] = useState(blank);
-  const [busy, setBusy] = useState(Boolean(initialId)),
+  const [current, setCurrent] = useState<Document | undefined>(cached),
+    [text, setText] = useState(cached?.markdown ?? blank);
+  const [busy, setBusy] = useState(Boolean(initialId && !cached)),
     [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
-  const operation = useRef(Boolean(initialId));
+  const operation = useRef(Boolean(initialId && !cached));
   const latestText = useRef(text);
   latestText.current = text;
   const currentRef = useRef(current);
@@ -42,6 +66,10 @@ export function App({
   const upload = useRef<HTMLInputElement>(null);
   const area = useRef<NoteViewHandle>(null);
   const [noteSession, setNoteSession] = useState(0);
+  /** The shown note's session, for responses that arrive after another note may be shown. */
+  const shownSession = useRef(0);
+  /** Pending while the note shown from the device cache is checked against the server. */
+  const verified = useRef<Promise<void>>(undefined);
   const finder = useRef<HTMLInputElement>(null);
   const help = useRef<HTMLDialogElement>(null);
   const pending = useRef<Span | null>(null);
@@ -54,22 +82,20 @@ export function App({
   const dirty = text !== (current?.markdown ?? blank);
   useEffect(() => {
     if (!initialId) return;
+    // A remembered note that was deleted elsewhere just leaves a new note open.
+    const report = initialId === (requestedId ?? defaultId);
+    if (cached) {
+      rememberNote(cached.id);
+      revalidate(cached, api.get(cached.id), report);
+      return;
+    }
     const controller = new AbortController();
-    void api
-      .get(initialId, controller.signal)
+    void fetched(api.get(initialId, controller.signal), initialId)
       .then((doc) => {
-        if (controller.signal.aborted) return;
-        currentRef.current = doc;
-        latestText.current = doc.markdown;
-        setCurrent(doc);
-        setText(doc.markdown);
-        setNoteSession((value) => value + 1);
-        rememberNote(doc.id);
+        if (!controller.signal.aborted) show(doc);
       })
       .catch((error) => {
-        // A remembered note that was deleted elsewhere just leaves a new note open.
-        if (!controller.signal.aborted && initialId === (requestedId ?? defaultId))
-          setError(messageOf(error));
+        if (!controller.signal.aborted && report) setError(messageOf(error));
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -80,7 +106,7 @@ export function App({
     return () => controller.abort();
   }, []);
   const { prefetch, load, forget } = usePrefetch(api, currentRef);
-  const { flush, save, unsaved, startSession } = useAutosave({
+  const { flush, save, unsaved, startSession, pause } = useAutosave({
     api,
     upsert,
     text,
@@ -90,7 +116,11 @@ export function App({
     operation,
     setCurrent,
     setError,
-    onSaved: (doc) => forget(doc.id),
+    onSaved: (doc) => {
+      forget(doc.id);
+      cacheNote(doc);
+    },
+    verifying: () => verified.current,
   });
   /** Blocking operations (loading, switching, uploading). Saves run separately and never block typing. */
   const run = useCallback(async (fn: () => Promise<void>) => {
@@ -109,14 +139,19 @@ export function App({
       setBusy(false);
     }
   }, []);
-  const select = useCallback((doc?: Document) => {
+  /** Shows a document in a new session: a new editor and undo history, and no late responses. */
+  const show = useCallback((doc?: Document) => {
     currentRef.current = doc;
     if (doc) rememberNote(doc.id);
     latestText.current = doc?.markdown ?? blank;
+    verified.current = undefined;
     startSession();
-    setNoteSession((session) => session + 1);
+    setNoteSession(++shownSession.current);
     setCurrent(doc);
     setText(doc?.markdown ?? blank);
+  }, []);
+  const select = useCallback((doc?: Document) => {
+    show(doc);
     try {
       const url = new URL(location.href);
       if (doc) url.searchParams.set("doc", doc.id);
@@ -126,6 +161,48 @@ export function App({
       /* location.href is always a valid URL in a browser. */
     }
   }, []);
+  /**
+   * Checks a note shown from the device cache. Saves wait briefly for the answer, so they are
+   * rarely based on an unconfirmed SHA; a save for a page being left, or one after a slow or failed
+   * check, uses the cached SHA, which the server still checks. Answers for a note that is no longer
+   * shown change nothing on screen.
+   */
+  function revalidate(shown: Document, fresh: Promise<Document>, report: boolean) {
+    const session = shownSession.current;
+    const done: Promise<void> = fresh
+      .then(
+        (doc) => {
+          // A late answer may predate a later save of this note; only the shown note's is current.
+          if (session !== shownSession.current) return;
+          // A save acknowledged first is newer than this answer, on screen and on the device.
+          if (currentRef.current?.sha !== shown.sha) return;
+          cacheNote(doc);
+          if (doc.sha === shown.sha) return;
+          // Unedited: show the newer version in a new session, so undo cannot return to the old one.
+          if (latestText.current === shown.markdown) show(doc);
+          // Edited: keep the text on its cached base, so saving it would conflict; say so now.
+          else pause(outdatedCopy);
+        },
+        (error) => {
+          if (!isMissing(error)) return;
+          forgetDeleted(shown.id);
+          if (session !== shownSession.current) return;
+          if (latestText.current === shown.markdown) {
+            select(undefined);
+            if (report) setError(messageOf(error));
+            return;
+          }
+          // Never drop typed text: it stays open as a new note.
+          currentRef.current = undefined;
+          setCurrent(undefined);
+          setError(messageOf(error));
+        },
+      )
+      .finally(() => {
+        if (verified.current === done) verified.current = undefined;
+      });
+    verified.current = done;
+  }
   const switchTo = useCallback(
     (id?: string) => {
       if (operation.current) return;
@@ -133,7 +210,13 @@ export function App({
         // Save before leaving; ask only when the latest text could not be saved.
         await flush();
         if (unsaved() && !confirm("保存できなかった変更を破棄しますか？")) return;
-        select(id ? await load(id) : undefined);
+        const copy = id ? cachedNote(id) : undefined;
+        if (copy) {
+          select(copy);
+          revalidate(copy, load(copy.id), true);
+          return;
+        }
+        select(id ? await fetched(load(id), id) : undefined);
       });
     },
     [run, select],
@@ -292,7 +375,8 @@ export function App({
             markdown={text}
             onChange={updateNote}
             readOnly={busy}
-            focusAt={!current && !busy ? 2 : null}
+            // Only an untouched new note takes the caret, not text kept from a note deleted elsewhere.
+            focusAt={!current && !busy && !dirty ? 2 : null}
           />
         </div>
       </main>

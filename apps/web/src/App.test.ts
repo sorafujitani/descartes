@@ -5,8 +5,10 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { client, type Document } from "@descartes/shared";
 import { EditorView } from "@codemirror/view";
+import { undo } from "@codemirror/commands";
 import { App, autosaveTiming } from "./App";
-import { NotePalette } from "./NotePalette";
+import { NotePalette, recentNotes } from "./NotePalette";
+import { cacheNote, cachedNote } from "./noteCache";
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // jsdom has no layout API. Geometry is asserted separately by the real Chromium Storybook suite.
 if (!Range.prototype.getClientRects)
@@ -505,12 +507,14 @@ test("the highlighted note is read before it is chosen and opens without another
   });
   await advance(150);
   assert.deepEqual(reads, ["/api/docs/" + other.id]);
+  assert.equal(cachedNote(other.id), undefined, "a highlighted note does not evict opened ones");
   await act(async () => {
     host.querySelector<HTMLButtonElement>('.palette-list button[data-index="0"]')!.click();
   });
   await advance(0);
   assert.equal(editor().state.doc.toString(), other.markdown);
   assert.equal(reads.length, 1);
+  assert.deepEqual(cachedNote(other.id), other, "opening the note keeps it on the device");
 });
 
 test("the touch toolbar nests and un-nests the list item at the caret and keeps the editor focused", async () => {
@@ -540,4 +544,312 @@ test("the touch toolbar nests and un-nests the list item at the caret and keeps 
   });
   await click("インデント");
   assert.equal(editor().state.doc.toString(), "# Draft\n- a\n- b");
+});
+
+/** A server whose note reads wait for `read`; saves are answered by `respond` or acknowledged. */
+function deviceCopyApi(
+  read: Promise<Response>,
+  respond?: (body: { markdown: string; sha?: string }) => Response | undefined,
+) {
+  const reads: string[] = [];
+  const writes: { method: string; body: { markdown: string; sha?: string } }[] = [];
+  const requests: Request[] = [];
+  const api = client("https://app.test", {}, async (url, init) => {
+    const request = new Request(String(url), init);
+    if (request.method === "GET") {
+      if (String(url).includes("?cursor=")) return Response.json({ items: [], next: null });
+      reads.push(new URL(request.url).pathname);
+      return read;
+    }
+    requests.push(request);
+    const body = await request.clone().json();
+    writes.push({ method: request.method, body });
+    return (
+      respond?.(body) ??
+      Response.json({
+        id: saved.id,
+        title: "Draft",
+        markdown: body.markdown,
+        sha: String(writes.length + 1).repeat(40),
+      })
+    );
+  });
+  return { api, reads, writes, requests };
+}
+
+test("a note kept on the device opens at once and saves only after the server confirms it", async () => {
+  cacheNote(saved);
+  const read = deferred<Response>();
+  const { api, reads, writes } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  assert.equal(editor().state.sliceDoc(), saved.markdown);
+  assert.equal(editor().state.readOnly, false);
+  assert.deepEqual(reads, ["/api/docs/" + saved.id]);
+  await inputDocument("# Draft\nbefore confirmation");
+  await saveNow();
+  assert.equal(writes.length, 0, "the cached SHA is not used before it is confirmed");
+  const view = editor();
+  await act(async () => {
+    read.resolve(Response.json(saved));
+  });
+  assert.equal(editor(), view, "an unchanged note stays in the same editor");
+  assert.deepEqual(writes, [
+    { method: "PUT", body: { markdown: "# Draft\nbefore confirmation", sha: saved.sha } },
+  ]);
+  assert.equal(cachedNote(saved.id)?.markdown, "# Draft\nbefore confirmation");
+});
+
+test("a newer server version replaces an unedited device copy", async () => {
+  cacheNote(saved);
+  const newer = { ...saved, markdown: "# Draft\nfrom another device", sha: "2".repeat(40) };
+  const read = deferred<Response>();
+  const { api } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  assert.equal(editor().state.sliceDoc(), saved.markdown);
+  await act(async () => {
+    read.resolve(Response.json(newer));
+  });
+  assert.equal(editor().state.sliceDoc(), newer.markdown);
+  assert.equal(undo(editor()), false, "undo cannot return to the cached text");
+  assert.deepEqual(cachedNote(saved.id), newer);
+});
+
+test("text typed on an outdated device copy is kept, autosave stops at once, and a save is checked against that copy", async () => {
+  fakeTimers();
+  cacheNote(saved);
+  const newer = { ...saved, markdown: "# Draft\nfrom another device", sha: "2".repeat(40) };
+  const read = deferred<Response>();
+  // Like GitHub, the server accepts a write only on its current SHA.
+  const { api, writes } = deviceCopyApi(read.promise, (body) =>
+    body.sha === newer.sha
+      ? undefined
+      : Response.json({ error: "保存が競合しました" }, { status: 409 }),
+  );
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nlocal");
+  await advance(autosaveTiming.idle);
+  assert.equal(writes.length, 0, "autosave waits for the server's version");
+  await act(async () => {
+    read.resolve(Response.json(newer));
+  });
+  await advance(0);
+  assert.equal(editor().state.sliceDoc(), "# Draft\nlocal");
+  const alert = () => host.querySelector('[role="alert"]')!.textContent!;
+  assert.match(alert(), /別の場所で更新されています/);
+  assert.match(alert(), /自動保存を止めています/);
+  assert.deepEqual(cachedNote(saved.id), newer, "reopening shows the newer version");
+  await inputDocument("# Draft\nlocal more");
+  await advance(autosaveTiming.max * 2);
+  await act(async () => {
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  assert.equal(writes.length, 0, "a save that would conflict is not sent");
+  await saveNow();
+  assert.deepEqual(
+    writes.map((write) => write.body),
+    [{ markdown: "# Draft\nlocal more", sha: saved.sha }],
+  );
+  assert.match(alert(), /競合/);
+});
+
+/** Leaves the page while a device copy is being checked, optionally while a ⌘S save waits for it. */
+async function leaveWhileChecking(waiting: boolean) {
+  cacheNote(saved);
+  const read = deferred<Response>();
+  const { api, writes, requests } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nleaving");
+  if (waiting) {
+    await saveNow();
+    assert.equal(writes.length, 0, "the save waits for the check");
+  }
+  await act(async () => {
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  assert.deepEqual(writes, [
+    { method: "PUT", body: { markdown: "# Draft\nleaving", sha: saved.sha } },
+  ]);
+  assert.equal(requests[0].keepalive, true);
+  await act(async () => {
+    read.resolve(Response.json(saved));
+  });
+}
+
+test("leaving the page saves a device copy at once with its cached SHA", () =>
+  leaveWhileChecking(false));
+
+test("leaving the page sends a save that waits for the device copy's check at once", () =>
+  leaveWhileChecking(true));
+
+test("a check of a device copy that never answers delays saves only briefly", async () => {
+  fakeTimers();
+  cacheNote(saved);
+  const { api, writes, requests } = deviceCopyApi(new Promise<Response>(() => {}));
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nslow network");
+  await advance(autosaveTiming.idle + autosaveTiming.verify - 1);
+  assert.equal(writes.length, 0, "autosave waits for the check first");
+  await advance(1);
+  assert.deepEqual(writes, [
+    { method: "PUT", body: { markdown: "# Draft\nslow network", sha: saved.sha } },
+  ]);
+  assert.equal(requests[0].keepalive, false);
+  // Later saves, and switching notes, no longer wait for it.
+  await inputDocument("# Draft\nslow network, more");
+  await click("新規ノート");
+  assert.deepEqual(writes[1]?.body, {
+    markdown: "# Draft\nslow network, more",
+    sha: "2".repeat(40),
+  });
+  assert.equal(editor().state.sliceDoc(), "# ");
+});
+
+test("a check answered after a save of the device copy changes neither the note nor the device copy", async () => {
+  fakeTimers();
+  cacheNote(saved);
+  const read = deferred<Response>();
+  const { api, writes } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nsaved first");
+  await act(async () => {
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  const acknowledged = { ...saved, markdown: "# Draft\nsaved first", sha: "2".repeat(40) };
+  assert.deepEqual(cachedNote(saved.id), acknowledged);
+  // An answer that predates the save, with an older version.
+  await act(async () => {
+    read.resolve(Response.json({ ...saved, markdown: "# Draft\nolder", sha: "9".repeat(40) }));
+  });
+  assert.equal(editor().state.sliceDoc(), "# Draft\nsaved first");
+  assert.deepEqual(cachedNote(saved.id), acknowledged);
+  assert.equal(host.querySelector('[role="alert"]'), null);
+  await inputDocument("# Draft\nsaved first, then more");
+  await advance(autosaveTiming.idle);
+  assert.deepEqual(writes[1]?.body, {
+    markdown: "# Draft\nsaved first, then more",
+    sha: acknowledged.sha,
+  });
+});
+
+test("a note deleted elsewhere is dropped from the device and from recent notes", async () => {
+  cacheNote(saved);
+  const { api } = deviceCopyApi(
+    Promise.resolve(Response.json({ error: "Not found." }, { status: 404 })),
+  );
+  await mount(createElement(App, { api, initialId: saved.id }));
+  assert.equal(editor().state.sliceDoc(), "# ");
+  assert.equal(cachedNote(saved.id), undefined);
+  assert.equal(recentNotes().includes(saved.id), false);
+  assert.match(host.querySelector('[role="alert"]')!.textContent!, /Not found/);
+});
+
+test("text typed into a note deleted elsewhere stays open and saves as a new note", async () => {
+  cacheNote(saved);
+  const read = deferred<Response>();
+  const { api, writes } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nkeep me");
+  await act(async () => {
+    read.resolve(Response.json({ error: "Not found." }, { status: 404 }));
+  });
+  assert.equal(editor().state.sliceDoc(), "# Draft\nkeep me");
+  assert.equal(cachedNote(saved.id), undefined);
+  await saveNow();
+  assert.deepEqual(writes, [{ method: "POST", body: { markdown: "# Draft\nkeep me" } }]);
+});
+
+test("switching to a note kept on the device saves the open note first and ignores a late answer", async () => {
+  const other: Document = {
+    id: "00000000-0000-0000-0000-000000000002",
+    title: "Other",
+    markdown: "# Other",
+    sha: "2".repeat(40),
+  };
+  cacheNote(other);
+  const read = deferred<Response>();
+  const writes: { markdown: string; sha?: string }[] = [];
+  const api = client("https://app.test", {}, async (url, init) => {
+    const request = new Request(String(url), init);
+    const path = new URL(request.url).pathname;
+    if (request.method !== "GET") {
+      const body = await request.json();
+      writes.push(body);
+      return Response.json({ ...saved, markdown: body.markdown, sha: "3".repeat(40) });
+    }
+    if (path === "/api/docs")
+      return Response.json({ items: [{ id: other.id, title: other.title }], next: null });
+    return path.endsWith(other.id) ? read.promise : Response.json(saved);
+  });
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument("# Draft\nunsaved");
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", metaKey: true, bubbles: true }));
+  });
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('.palette-list button[data-index="0"]')!.click();
+  });
+  assert.deepEqual(writes, [{ markdown: "# Draft\nunsaved", sha: saved.sha }]);
+  assert.equal(editor().state.sliceDoc(), other.markdown);
+  assert.equal(editor().state.readOnly, false);
+  await click("新規ノート");
+  await act(async () => {
+    read.resolve(Response.json({ ...other, markdown: "# Other\nnewer", sha: "4".repeat(40) }));
+  });
+  assert.equal(editor().state.sliceDoc(), "# ");
+});
+
+test("the device cache keeps recent notes within its budget and ignores invalid data", async () => {
+  const note = (n: number, markdown = "# Note " + n): Document => ({
+    id: "00000000-0000-0000-0000-" + String(n).padStart(12, "0"),
+    title: "Note " + n,
+    markdown,
+    sha: "a".repeat(40),
+  });
+  const stored = () =>
+    Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((key) =>
+      key?.startsWith("note:"),
+    ).length;
+  for (let n = 1; n <= 25; n++) cacheNote(note(n));
+  assert.equal(stored(), 20);
+  assert.equal(cachedNote(note(5).id), undefined, "the least recently used notes are evicted");
+  assert.deepEqual(cachedNote(note(6).id), note(6));
+  // A note too large to keep also drops its older copy.
+  cacheNote(note(25, "# Big\n" + "x".repeat(300_000)));
+  assert.equal(cachedNote(note(25).id), undefined);
+  localStorage.clear();
+  const large = (n: number) => note(n, "# Large\n" + "x".repeat(120_000));
+  for (let n = 1; n <= 10; n++) cacheNote(large(n));
+  assert.equal(cachedNote(large(1).id), undefined, "the total size is bounded");
+  assert.deepEqual(cachedNote(large(10).id), large(10));
+  localStorage.clear();
+
+  // Invalid stored data is never shown; the note waits for the server as without a copy.
+  localStorage.setItem("noteCache", JSON.stringify([{ id: saved.id, size: 100 }]));
+  localStorage.setItem("note:" + saved.id, JSON.stringify({ ...saved, sha: "not-a-sha" }));
+  assert.equal(cachedNote(saved.id), undefined);
+  localStorage.setItem("note:" + saved.id, JSON.stringify({ ...saved, id: note(2).id }));
+  assert.equal(cachedNote(saved.id), undefined);
+  localStorage.setItem("note:" + saved.id, "{");
+  assert.equal(cachedNote(saved.id), undefined);
+  localStorage.setItem("noteCache", "oops");
+  localStorage.setItem("note:" + saved.id, JSON.stringify(saved));
+  assert.equal(cachedNote(saved.id), undefined, "a copy missing from the index is not used");
+  localStorage.setItem("note:" + saved.id, JSON.stringify({ ...saved, markdown: "# Bad" }));
+  const read = deferred<Response>();
+  const { api } = deviceCopyApi(read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  assert.equal(editor().state.readOnly, true);
+  await act(async () => {
+    read.resolve(Response.json(saved));
+  });
+  assert.equal(editor().state.sliceDoc(), saved.markdown);
+
+  // A full or unavailable storage never breaks caching callers.
+  localStorage.clear();
+  const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  assert.doesNotThrow(() => cacheNote(saved));
+  full.mockRestore();
+  assert.equal(cachedNote(saved.id), undefined);
 });

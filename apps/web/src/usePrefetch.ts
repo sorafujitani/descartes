@@ -3,7 +3,9 @@ import type { client, Document } from "@descartes/shared";
 
 /**
  * A note read while it is highlighted in the switcher opens without a round trip. It is used only
- * briefly: an older copy could be outdated, and saving it would then report a conflict.
+ * briefly: an older copy could be outdated, and saving it would then report a conflict. It is kept
+ * only in memory, so merely highlighted notes never evict opened ones from the device cache; opening
+ * the note stores it there.
  */
 const PREFETCH_TTL = 10_000;
 

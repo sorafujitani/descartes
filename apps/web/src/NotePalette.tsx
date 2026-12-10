@@ -37,6 +37,14 @@ export function rememberNote(id: string) {
     /* Storage may be unavailable (private mode); recents are only a convenience. */
   }
 }
+/** A note deleted elsewhere is no longer offered as the note to reopen. */
+export function forgetNote(id: string) {
+  try {
+    localStorage.setItem(recentKey, JSON.stringify(recentNotes().filter((other) => other !== id)));
+  } catch {
+    /* Storage may be unavailable (private mode); recents are only a convenience. */
+  }
+}
 
 type Row = Summary & { snippet?: string };
 /** Rows re-render only when their own state changes, not on every highlight move. */
