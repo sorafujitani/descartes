@@ -7,12 +7,13 @@ import {
   INDEX_BATCH_BYTES,
   indexRow,
   SearchIndex,
+  treeVersion,
   type SearchDatabase,
   type IndexBlob,
   type IndexRow,
 } from "./search-index.ts";
 import { SingleFlight } from "./single-flight.ts";
-import { documentTree, type Entry } from "./tree.ts";
+import { documentTree, type Entry, type TreeSnapshot } from "./tree.ts";
 export { fail, HttpError } from "./repository.ts";
 export interface Env {
   GITHUB_REPOSITORY: string;
@@ -21,6 +22,11 @@ export interface Env {
   ACCESS_ISSUER: string;
   ACCESS_AUD: string;
   SEARCH_DB?: SearchDatabase;
+}
+/** Key-value storage that outlives the adapter, such as the Notebook Durable Object's storage. */
+export interface KeyValueStore {
+  get<T>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
 }
 /*
  * Workers Free allows 50 subrequests per request; D1 calls are counted conservatively as well.
@@ -48,13 +54,73 @@ const CONTENT_BUDGET = 8 * 1024 * 1024;
 const WARM_BLOBS = 40;
 // Commit each chunk so a run cut short by limits still keeps its progress for the next run.
 const WARM_CHUNK = 8;
+// A tree that matched the last complete warm skips D1 for at most this long, so rows lost outside
+// this adapter are still restored periodically.
+const UNCHANGED_TTL = 6 * 60 * 60_000;
+// Durable Object values are bounded; a larger tree is just not persisted.
+const SNAPSHOT_BYTES = 1024 * 1024;
+const TREE_KEY = "tree:v1";
+const WARMED_KEY = "warmed:v1";
 export type WarmReport = {
   documents: number;
   indexed: number;
   failed: number;
   oversized: number;
   remaining: number;
+  /** The tree matched the last complete warm, so no D1 work was done. */
+  unchanged?: true;
 };
+
+/** Never throws: a storage failure only costs the GitHub or D1 reads a stored value would save. */
+function durable(store: KeyValueStore | undefined) {
+  let warned = false;
+  const unavailable = () => {
+    if (!warned) console.warn(JSON.stringify({ event: "notebook_storage_unavailable" }));
+    warned = true;
+    return undefined;
+  };
+  return {
+    async get(key: string): Promise<unknown> {
+      try {
+        return await store?.get<unknown>(key);
+      } catch {
+        return unavailable();
+      }
+    },
+    /** Issues the write synchronously, so writes keep their call order. */
+    async put(key: string, value: unknown) {
+      try {
+        await store?.put(key, value);
+      } catch {
+        unavailable();
+      }
+    },
+  };
+}
+function snapshotOf(value: unknown): TreeSnapshot | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const { etag, entries } = JSON.parse(value);
+    const valid =
+      typeof etag === "string" &&
+      Array.isArray(entries) &&
+      entries.every(
+        (entry) =>
+          typeof entry?.id === "string" &&
+          typeof entry.sha === "string" &&
+          (entry.size === undefined || typeof entry.size === "number"),
+      );
+    return valid ? { etag, entries } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** The tree version of the last complete warm, and when it completed. */
+type WarmMark = { version: string; at: number };
+function markOf(value: unknown): WarmMark | null {
+  const { version, at } = (value ?? {}) as { version?: unknown; at?: unknown };
+  return typeof version === "string" && typeof at === "number" ? { version, at } : null;
+}
 type Budget = { left: number };
 type Loaded = IndexBlob | IndexRow;
 export type GitHubRepository = Repository & {
@@ -62,8 +128,16 @@ export type GitHubRepository = Repository & {
   warm(blobBudget?: number): Promise<WarmReport>;
 };
 
-/** One adapter per repository/credential/branch, retained by the Notebook Durable Object (never a public HTTP cache). */
-export function github(env: Env, send: typeof fetch = fetch, now = Date.now): GitHubRepository {
+/**
+ * One adapter per repository/credential/branch, retained by the Notebook Durable Object (never a
+ * public HTTP cache). `store` keeps the tree snapshot and the last complete warm across evictions.
+ */
+export function github(
+  env: Env,
+  send: typeof fetch = fetch,
+  now = Date.now,
+  store?: KeyValueStore,
+): GitHubRepository {
   const { request, call } = githubHttp(env, send);
   const ref = encodeURIComponent(env.GITHUB_BRANCH || "main");
   const index = env.SEARCH_DB ? new SearchIndex(env.SEARCH_DB, env) : undefined;
@@ -90,12 +164,45 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
   const blobSlot = semaphore(CONCURRENCY);
   const each = <T, R>(items: T[], fn: (item: T) => Promise<R>) =>
     mapConcurrent(CONCURRENCY, items, fn);
-  const tree = documentTree(call, env.GITHUB_BRANCH || "main", now, async (entries) => {
-    if (now() - prunedAt < PRUNE_INTERVAL) return;
+  const stored = durable(store);
+  // This adapter is the mark's only writer (one per Durable Object), so it is read at most once.
+  let mark: Promise<WarmMark | null> | undefined;
+  const readMark = () => (mark ??= stored.get(WARMED_KEY).then(markOf));
+  function writeMark(value: WarmMark | null) {
+    mark = Promise.resolve(value);
+    return stored.put(WARMED_KEY, value);
+  }
+  let hashed: { entries: Entry[]; version: Promise<string> } | undefined;
+  /** `treeVersion`, cached for the listing that a tree read and `warm` share. */
+  function versionOf(entries: Entry[]) {
+    if (hashed?.entries !== entries) hashed = { entries, version: treeVersion(entries) };
+    return hashed.version;
+  }
+  async function prune(entries: Entry[]) {
     prunedAt = now();
-    // A save racing this tree read may lose its fresh row; that only costs one re-fetch.
+    // Pruning deletes the marked tree's rows that `entries` lack, so the mark is cleared first:
+    // otherwise a tree reverted to the marked one would be skipped with those rows missing.
+    const last = await readMark();
+    if (last && last.version !== (await versionOf(entries))) await writeMark(null);
     await indexed((database) => database.prune(entries));
-  });
+  }
+  const tree = documentTree(
+    call,
+    env.GITHUB_BRANCH || "main",
+    now,
+    async (entries) => {
+      if (now() - prunedAt < PRUNE_INTERVAL) return;
+      // A save racing this tree read may lose its fresh row; that only costs one re-fetch.
+      await prune(entries);
+    },
+    store && {
+      load: async () => snapshotOf(await stored.get(TREE_KEY)),
+      save(snapshot) {
+        const json = JSON.stringify(snapshot);
+        if (json.length <= SNAPSHOT_BYTES) void stored.put(TREE_KEY, json);
+      },
+    },
+  );
   const checkingPrivate = new SingleFlight<"repo", void>();
   // Only a confirmed private=true result is reused, and only by reads.
   let privateUntil = -Infinity;
@@ -321,11 +428,15 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
       const prunedBefore = prunedAt;
       const entries = await tree.read();
       report.documents = entries.length;
-      // The tree read may already have pruned; otherwise prune here so every run bounds the table.
-      if (prunedAt === prunedBefore) {
-        prunedAt = now();
-        await indexed((database) => database.prune(entries));
+      const version = store && (await versionOf(entries));
+      if (version !== undefined) {
+        const last = await readMark();
+        const age = last ? now() - last.at : NaN;
+        if (last?.version === version && age >= 0 && age < UNCHANGED_TTL)
+          return { ...report, unchanged: true };
       }
+      // The tree read may already have pruned; otherwise prune here so every run bounds the table.
+      if (prunedAt === prunedBefore) await prune(entries);
       const known = await indexed((database) => database.titles(entries.map((e) => e.sha)));
       if (!known) return { ...report, remaining: entries.length };
       for (const [sha, title] of known) titles.set(sha, title);
@@ -350,6 +461,9 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
         report.oversized += oversized;
         report.failed += loaded.length - blobs.length;
       }
+      // Oversized documents never fit a row, so they do not keep the tree from being complete.
+      if (version !== undefined && report.remaining === 0 && report.failed === 0)
+        await writeMark({ version, at: now() });
       return report;
     },
     async list(cursor) {
