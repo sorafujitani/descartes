@@ -68,7 +68,11 @@ documents.get("/docs", async (c) => {
     ).join("") +
     '"';
   const headers = { ...privateHeaders, ETag: etag };
-  if (c.req.header("If-None-Match") === etag) return new Response(null, { status: 304, headers });
+  // Cloudflare weakens the ETag (W/"…") when it compresses the response, so compare weakly.
+  const matches = (c.req.header("If-None-Match") ?? "")
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === etag);
+  if (matches) return new Response(null, { status: 304, headers });
   return new Response(text, { headers: { ...headers, "Content-Type": "application/json" } });
 });
 
