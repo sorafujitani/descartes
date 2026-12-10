@@ -65,7 +65,7 @@ import WebKit
     if path.hasPrefix("/asset/") {
       // Only names produced by the notebook's attachment endpoint carry credentials.
       let name = String(path.dropFirst("/asset/".count))
-      guard name.range(of: "^" + API.assetName + "$", options: .regularExpression) != nil else {
+      guard API.isAssetName(name) else {
         return task.didFailWithError(URLError(.fileDoesNotExist))
       }
       let id = ObjectIdentifier(task)
@@ -129,13 +129,18 @@ enum VimMode: String {
   private var focusRequest = 0
   /// Called with each message for tests.
   var observe: ((String) -> Void)?
+  /// One image cache per API origin, kept for the run. Memory and disk hits need no credentials;
+  /// each download reads them again (`ImageCache.make`), so fixing them needs no restart.
+  private var imageCaches: [URL: ImageCache] = [:]
+  /// The origin read for the first image, updated when a download finds that it has changed.
+  private var imageOrigin: URL?
 
   /// `images` loads note images; tests replace it, the app uses the notebook API.
   func makeWebView(demo: Bool, images: ((String) async throws -> Data)? = nil) -> WKWebView {
     let configuration = WKWebViewConfiguration()
     if let root = EditorScheme.bundledRoot() {
       configuration.setURLSchemeHandler(
-        EditorScheme(root: root, images: images ?? { try await API(demo: demo).imageData($0) }),
+        EditorScheme(root: root, images: images ?? { try await self.image($0, demo: demo) }),
         forURLScheme: EditorScheme.scheme)
     }
     configuration.userContentController.add(WeakHandler(self), name: "descartes")
@@ -157,6 +162,24 @@ enum VimMode: String {
           + "エディタが見つかりません。pnpm build:macos で作り直してください。</p>", baseURL: nil)
     }
     return view
+  }
+
+  /// Missing credentials fail this request and are read again for the next one.
+  private func image(_ name: String, demo: Bool) async throws -> Data {
+    let origin = try imageOrigin ?? API(demo: demo).origin
+    do {
+      return try await imageCache(for: origin, demo: demo).image(name)
+    } catch let changed as ImageCache.OriginChanged {
+      // The settings now name another origin: its own cache serves this and later images.
+      return try await imageCache(for: changed.origin, demo: demo).image(name)
+    }
+  }
+  private func imageCache(for origin: URL, demo: Bool) -> ImageCache {
+    imageOrigin = origin
+    if let cache = imageCaches[origin] { return cache }
+    let cache = ImageCache.make(origin: origin, demo: demo)
+    imageCaches[origin] = cache
+    return cache
   }
 
   /// Pushes the current note, editor options and focus requests to the page.

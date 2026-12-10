@@ -117,18 +117,18 @@ struct API {
   }
   static let assetName =
     #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp)"#
+  /// The whole name must match (`$` alone would also accept a trailing newline).
+  static func isAssetName(_ name: String) -> Bool {
+    name.range(of: assetName, options: .regularExpression) == name.startIndex..<name.endIndex
+  }
   func imageData(_ name: String) async throws -> Data {
-    guard
-      name.range(of: Self.assetName, options: .regularExpression) == name.startIndex..<name.endIndex
-    else {
-      throw Problem("画像の参照先が正しくありません。")
-    }
+    guard Self.isAssetName(name) else { throw Problem("画像の参照先が正しくありません。") }
     var req = URLRequest(url: origin.appending(path: "api/assets/" + name))
     req.allHTTPHeaderFields = headers
     let (data, response) = try await session.data(for: req)
     guard let http = response as? HTTPURLResponse, http.statusCode == 200,
       ["image/png", "image/jpeg", "image/webp"].contains(http.mimeType ?? ""),
-      data.count <= 4 * 1024 * 1024
+      data.count <= ImageCache.imageLimit
     else { throw Problem("画像を読み込めませんでした。") }
     return data
   }

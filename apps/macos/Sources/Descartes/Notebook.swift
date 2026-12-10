@@ -5,9 +5,12 @@ import SwiftUI
   /// Autosave waits for a pause in typing, but never leaves continuous typing unsaved for longer
   /// than `limit`. Every save is a Git commit, and GitHub limits content-creating requests (roughly
   /// 80 per minute and 500 per hour), so keystrokes are coalesced instead of saved one by one.
+  /// Like the web app's autosave (apps/web/src/useAutosave.ts), it waits 10 s idle and 60 s at
+  /// most: fewer, larger saves make fewer Git commits, and the wait never delays a save that
+  /// matters, because switching to another app or note and quitting save at once.
   struct Timing {
-    var idle: Duration = .seconds(4)
-    var limit: Duration = .seconds(45)
+    var idle: Duration = .seconds(10)
+    var limit: Duration = .seconds(60)
     var retry: Duration = .seconds(30)
   }
   typealias Store = (_ markdown: String, _ base: Document?) async throws -> Document
