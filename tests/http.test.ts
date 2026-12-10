@@ -107,10 +107,44 @@ test("a complete list carries an ETag and an unchanged list is an empty 304", as
   assert.equal(again.status, 304);
   assert.equal(again.headers.get("Cache-Control"), "private, no-store");
   assert.equal(await again.text(), "");
+  const head = await route(request("docs", { method: "HEAD" }), store);
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("ETag"), etag);
+  assert.equal(await head.text(), "");
   await store.save(crypto.randomUUID(), "# B");
   const changed = await route(request("docs", { headers: { "If-None-Match": etag } }), store);
   assert.equal(changed.status, 200);
   assert.equal((await changed.json()).items.length, 2);
+});
+
+test("mounted routes keep strict paths and a consistent JSON fallback", async () => {
+  const store = memoryStore();
+  for (const path of ["docs/", "search/", "assets", "unknown"]) {
+    const response = await route(request(path), store);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    assert.deepEqual(await response.json(), { error: "Not found." });
+  }
+});
+
+test("document writes reject oversized or invalid JSON and versions before storage", async () => {
+  const store = {
+    ...memoryStore(),
+    async save(): Promise<never> {
+      assert.fail("invalid input must not reach storage");
+    },
+  };
+  const headers = { "X-Descartes-Write": "1" };
+  const id = crypto.randomUUID();
+  for (const [path, method, body, status] of [
+    ["docs", "POST", "null", 400],
+    ["docs", "POST", JSON.stringify({ markdown: "# " + "x".repeat(768 * 1024) }), 413],
+    ["docs/" + id, "PUT", JSON.stringify({ markdown: "# A", sha: 42 }), 400],
+  ] as const) {
+    const response = await route(request(path, { method, body, headers }), store);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+  }
 });
 
 test("reads overlap the privacy check but never answer before it passes; writes wait for it", async () => {

@@ -116,4 +116,6 @@ npx @hono/cli@1.0.0 routes apps/api/dev/demo.ts
 npx @hono/cli@1.0.0 request /api/search apps/api/dev/demo.ts --runtime node --no-bindings
 ```
 
+Run `node scripts/bench-api.mjs` from the repository root to measure API request time with stubbed storage and no network. Run it several times on the same machine when comparing branches; it does not measure Cloudflare or GitHub latency.
+
 See the [Storybook guide](apps/web/.storybook/README.md) for browser test setup. For changes to editing behavior, add a case to [`tests/fixtures/editing-scenarios.json`](tests/fixtures/editing-scenarios.json).

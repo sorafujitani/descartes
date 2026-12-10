@@ -1,10 +1,12 @@
 import { fail, HttpError } from "./repository.ts";
 
+export const privateHeaders = {
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+};
+
 export const json = (data: unknown, status = 200) =>
-  Response.json(data, {
-    status,
-    headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
-  });
+  Response.json(data, { status, headers: privateHeaders });
 export const errorResponse = (error: unknown) =>
   json(
     { error: error instanceof HttpError ? error.message : "Request failed." },
