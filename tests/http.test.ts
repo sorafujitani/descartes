@@ -107,6 +107,9 @@ test("a complete list carries an ETag and an unchanged list is an empty 304", as
   assert.equal(again.status, 304);
   assert.equal(again.headers.get("Cache-Control"), "private, no-store");
   assert.equal(await again.text(), "");
+  // The edge returns a compressed list with a weak ETag, which clients send back as is.
+  const weak = await route(request("docs", { headers: { "If-None-Match": "W/" + etag } }), store);
+  assert.equal(weak.status, 304);
   const head = await route(request("docs", { method: "HEAD" }), store);
   assert.equal(head.status, 200);
   assert.equal(head.headers.get("ETag"), etag);
