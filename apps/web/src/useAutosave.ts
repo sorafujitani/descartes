@@ -28,6 +28,7 @@ export function useAutosave({
   setCurrent,
   setError,
   onSaved,
+  verifying,
 }: {
   api: ReturnType<typeof client>;
   upsert: (doc: Document) => void;
@@ -41,6 +42,8 @@ export function useAutosave({
   setError: Dispatch<SetStateAction<string>>;
   /** Called for every acknowledged save, also when another document is shown by then. */
   onSaved: (doc: Document) => void;
+  /** Pending while the shown note's cached copy is being checked; saves start after it settles. */
+  verifying: () => Promise<void> | undefined;
 }) {
   /** Incremented whenever another document is shown, so late save responses cannot apply to it. */
   const session = useRef(0);
@@ -69,8 +72,14 @@ export function useAutosave({
     const state = { draft: latestText.current, again: false, promise: Promise.resolve(true) };
     writing.current = state;
     state.promise = (async () => {
-      const owner = session.current;
+      let owner = session.current;
       try {
+        // A cached copy's SHA may be outdated; save only on a confirmed (or uncheckable) version.
+        const pending = verifying();
+        if (pending) {
+          await pending;
+          owner = session.current;
+        }
         while (true) {
           const draft = latestText.current;
           const base = currentRef.current;

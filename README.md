@@ -9,6 +9,7 @@ Descartes is a personal Markdown notebook for the web, mobile, and macOS. It sav
 
 - Edit Markdown with live formatting for lists, tasks, code, and images.
 - Notes save automatically. Use **⌘P** to find a note and **⌘K** to see all shortcuts.
+- Recently opened notes open instantly from a copy kept in the browser, then update from the server.
 - Install the web app on your phone from the browser menu. On iOS, use **Add to Home Screen**. The app needs a network connection.
 
 ## Quick start

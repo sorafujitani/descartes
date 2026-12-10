@@ -1,5 +1,6 @@
 import { useCallback, useRef, type RefObject } from "react";
 import type { client, Document } from "@descartes/shared";
+import { cacheNote } from "./noteCache";
 
 /**
  * A note read while it is highlighted in the switcher opens without a round trip. It is used only
@@ -18,9 +19,15 @@ export function usePrefetch(
       if (id === currentRef.current?.id || (hit && Date.now() - hit.at < PREFETCH_TTL)) return;
       const doc = api.get(id);
       const entry = { at: Date.now(), doc };
-      doc.catch(() => {
-        if (prefetched.current.get(id) === entry) prefetched.current.delete(id);
-      });
+      doc.then(
+        // Once opened or saved, the note is cached by that path; this copy may be older by then.
+        (fresh) => {
+          if (prefetched.current.get(id) === entry) cacheNote(fresh);
+        },
+        () => {
+          if (prefetched.current.get(id) === entry) prefetched.current.delete(id);
+        },
+      );
       prefetched.current.set(id, entry);
     },
     [api],
