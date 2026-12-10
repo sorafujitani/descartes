@@ -21,6 +21,7 @@ import {
 } from "./editor-commands";
 import { noteTheme, proseHighlight } from "./editor-theme";
 import { assetSource, liveExtensions } from "./live-markdown";
+import { imageFiles, pendingUploads, uploadImages } from "./image-upload";
 
 export { assetSource } from "./live-markdown";
 export { runCommand, type EditCommand } from "./editor-commands";
@@ -32,6 +33,12 @@ export type NoteViewHandle = {
   setSelectionRange(start: number, end: number): void;
   /** Runs an editing command (menus, the Mac app's bridge); false when it does not apply. */
   command(name: EditCommand): boolean;
+  /** Uploads images to the caret (with `uploadImage`; otherwise does nothing). */
+  uploadImages(files: readonly File[]): void;
+  /** True while an image is being uploaded into this editor. */
+  readonly uploading: boolean;
+  /** Resolves once no image upload into this editor is in progress (and its image is inserted). */
+  uploaded(): Promise<void>;
 };
 const externalChange = Annotation.define<boolean>();
 const noKeyboardExtension: Extension = [];
@@ -50,6 +57,13 @@ export const NoteView = forwardRef<
     keyboardExtension?: Extension;
     /** Resolves repository image names to URLs; the web app uses /api/assets/. */
     assetUrl?: (name: string) => string;
+    /**
+     * Uploads a pasted, dropped or chosen image and resolves to its Markdown path; it reports its
+     * own errors and rejects to insert nothing. Without it (the Mac app), images are not taken.
+     */
+    uploadImage?: (file: File) => Promise<string>;
+    /** Called when uploading into this editor starts (true) and when it is over or the editor is gone. */
+    onUploading?: (uploading: boolean) => void;
   }
 >(function NoteView(
   {
@@ -60,6 +74,8 @@ export const NoteView = forwardRef<
     raw = false,
     keyboardExtension = noKeyboardExtension,
     assetUrl,
+    uploadImage,
+    onUploading,
   },
   ref,
 ) {
@@ -72,6 +88,27 @@ export const NoteView = forwardRef<
   rawRef.current = raw;
   const change = useRef(onChange);
   change.current = onChange;
+  const uploadRef = useRef(uploadImage);
+  uploadRef.current = uploadImage;
+  const uploadingRef = useRef(onUploading);
+  uploadingRef.current = onUploading;
+  /** Uploads in progress, each settled once its images are inserted. */
+  const uploads = useRef(new Set<Promise<void>>());
+  /** Starts uploading `files` to `pos`; editing goes on meanwhile. */
+  const startUpload = (view: EditorView, files: readonly File[], pos: number) => {
+    const upload = uploadRef.current;
+    if (!upload || !files.length) return false;
+    const done = uploadImages(view, files, pos, upload, () => editor.current === view).finally(
+      () => {
+        uploads.current.delete(done);
+        // A destroyed editor already reported that it stopped uploading.
+        if (!uploads.current.size && editor.current === view) uploadingRef.current?.(false);
+      },
+    );
+    uploads.current.add(done);
+    if (uploads.current.size === 1) uploadingRef.current?.(true);
+    return true;
+  };
   /** The editor's text as last emitted or applied; echoing it back needs no comparison. */
   const synced = useRef(source);
   /**
@@ -116,6 +153,16 @@ export const NoteView = forwardRef<
       },
       command(name) {
         return editor.current ? runCommand(editor.current, name) : false;
+      },
+      uploadImages(files) {
+        const view = editor.current;
+        if (view && startUpload(view, files, view.state.selection.main.head)) focusWhenEditable();
+      },
+      get uploading() {
+        return uploads.current.size > 0;
+      },
+      async uploaded() {
+        while (uploads.current.size) await Promise.allSettled(uploads.current);
       },
     }),
     [],
@@ -207,7 +254,36 @@ export const NoteView = forwardRef<
             return true;
           }),
           pasteAsLink,
+          pendingUploads,
           EditorView.domEventHandlers({
+            paste(event, view) {
+              // Text wins: spreadsheets and documents also offer a picture of what was copied.
+              if (!uploadRef.current || view.state.readOnly) return false;
+              if (event.clipboardData?.getData("text/plain")) return false;
+              const files = imageFiles(event.clipboardData);
+              if (!files.length) return false;
+              event.preventDefault();
+              return startUpload(view, files, view.state.selection.main.head);
+            },
+            dragover(event, view) {
+              if (!uploadRef.current || view.state.readOnly) return false;
+              if (!event.dataTransfer?.types.includes("Files")) return false;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "copy";
+              return true;
+            },
+            drop(event, view) {
+              if (!uploadRef.current || view.state.readOnly) return false;
+              const files = imageFiles(event.dataTransfer);
+              if (!files.length) return false;
+              event.preventDefault();
+              const pos =
+                view.posAtCoords({ x: event.clientX, y: event.clientY }) ??
+                view.state.selection.main.head;
+              view.dispatch({ selection: { anchor: pos } });
+              view.focus();
+              return startUpload(view, files, pos);
+            },
             compositionend(_event, view) {
               setTimeout(() => composedShortcut(view));
               return false;
@@ -269,6 +345,8 @@ export const NoteView = forwardRef<
     editor.current = view;
     return () => {
       editor.current = null;
+      // Images still uploading are no longer inserted anywhere.
+      if (uploads.current.size) uploadingRef.current?.(false);
       view.destroy();
     };
   }, []);

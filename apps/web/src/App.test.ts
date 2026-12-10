@@ -3,10 +3,10 @@ import { afterEach, test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { client, type Document } from "@descartes/shared";
+import { attachTimeout, client, type Document } from "@descartes/shared";
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
-import { App, autosaveTiming } from "./App";
+import { App, autosaveTiming, uploadWait } from "./App";
 import { NotePalette, recentNotes } from "./NotePalette";
 import { cacheNote, cachedNote } from "./noteCache";
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -852,4 +852,354 @@ test("the device cache keeps recent notes within its budget and ignores invalid 
   assert.doesNotThrow(() => cacheNote(saved));
   full.mockRestore();
   assert.equal(cachedNote(saved.id), undefined);
+});
+
+const asset = (n: number) => `../assets/00000000-0000-4000-8000-${String(n).padStart(12, "0")}.png`;
+/**
+ * A note server whose image uploads wait until the test answers them (or, as with fetch, until
+ * their signal aborts). Reads of the note wait for `read` when it is given.
+ */
+function uploadApi(markdown: string, read?: Promise<Response>) {
+  const uploads: { body: unknown; response: ReturnType<typeof deferred<Response>> }[] = [];
+  const writes: { markdown: string; sha?: string }[] = [];
+  const api = client("https://app.test", {}, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/api/assets") {
+      const response = deferred<Response>();
+      uploads.push({ body: init?.body, response });
+      const signal = init?.signal;
+      return Promise.race([
+        response.promise,
+        new Promise<never>((_, reject) =>
+          signal?.addEventListener("abort", () => reject(signal.reason)),
+        ),
+      ]);
+    }
+    if (read && path === "/api/docs/" + saved.id) return read;
+    if (init?.method === "PUT" || init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      writes.push(body);
+      return Response.json({ ...saved, markdown: body.markdown, sha: "2".repeat(40) });
+    }
+    if (path === "/api/docs") return Response.json({ items: [], next: null });
+    return Response.json({ ...saved, markdown });
+  });
+  return { api, uploads, writes };
+}
+function imageFile(name = "shot.png", size = 64) {
+  return new File([new Uint8Array(size)], name, { type: "image/png" });
+}
+/** A paste into the note; jsdom has no DataTransfer, so the clipboard is a plain object. */
+async function paste(files: File[], text = "") {
+  await act(async () => {
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    const clipboardData = {
+      files,
+      items: [],
+      types: files.length ? ["Files"] : ["text/plain"],
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+    };
+    Object.defineProperty(event, "clipboardData", { value: clipboardData });
+    editor().contentDOM.dispatchEvent(event);
+  });
+}
+const uploading = () => host.querySelectorAll(".cm-image-uploading").length;
+
+test("a pasted image is inserted on its own line where the caret was, while editing goes on", async () => {
+  const { api, uploads, writes } = uploadApi("# Draft\none\ntwo");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: "# Draft\none".length } });
+  });
+  const file = imageFile();
+  await paste([file]);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].body, file, "a small image is sent as it is");
+  assert.equal(uploading(), 1);
+  assert.equal(editor().state.readOnly, false, "uploading never blocks typing");
+  // Text typed before and after that place meanwhile; a save made now has no placeholder.
+  await act(async () => {
+    const view = editor();
+    view.dispatch({ changes: { from: "# Draft\n".length, insert: "zero " } });
+    view.dispatch({
+      changes: { from: view.state.doc.length, insert: " three" },
+      selection: { anchor: view.state.doc.length + " three".length },
+    });
+  });
+  await saveNow();
+  assert.deepEqual(
+    writes.map((write) => write.markdown),
+    ["# Draft\nzero one\ntwo three"],
+  );
+  await act(async () => {
+    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+  });
+  assert.equal(editor().state.sliceDoc(), `# Draft\nzero one\n![画像](${asset(1)})\ntwo three`);
+  assert.equal(uploading(), 0);
+  assert.equal(editor().state.selection.main.head, editor().state.doc.length, "the caret stays");
+  await saveNow();
+  assert.equal(writes.at(-1)?.markdown, `# Draft\nzero one\n![画像](${asset(1)})\ntwo three`);
+  // The image is one undo step.
+  await act(async () => {
+    undo(editor());
+  });
+  assert.equal(editor().state.sliceDoc(), "# Draft\nzero one\ntwo three");
+});
+
+test("chosen images are uploaded one by one and inserted in order below the caret", async () => {
+  const { api, uploads } = uploadApi("# Draft\nend");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: editor().state.doc.length } });
+  });
+  const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+  assert.equal(input.multiple, true);
+  await act(async () => {
+    Object.defineProperty(input, "files", { value: [imageFile("a.png"), imageFile("b.png")] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  assert.equal(uploads.length, 1, "one upload at a time");
+  await act(async () => {
+    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+  });
+  assert.equal(uploads.length, 2);
+  assert.equal(uploading(), 1);
+  await act(async () => {
+    uploads[1].response.resolve(Response.json({ path: asset(2) }));
+  });
+  const text = `# Draft\nend\n![画像](${asset(1)})\n![画像](${asset(2)})\n`;
+  assert.equal(editor().state.sliceDoc(), text);
+  assert.equal(editor().state.selection.main.head, text.length, "typing continues below");
+  assert.equal(uploading(), 0);
+});
+
+test("a failed upload removes its placeholder and shows why", async () => {
+  const { api, uploads } = uploadApi("# Draft\nbody");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await paste([imageFile()]);
+  assert.equal(uploading(), 1);
+  await act(async () => {
+    uploads[0].response.resolve(
+      Response.json({ error: "PNG、JPEG、WebPの画像を選んでください。" }, { status: 415 }),
+    );
+  });
+  assert.equal(uploading(), 0);
+  assert.equal(editor().state.sliceDoc(), "# Draft\nbody");
+  assert.match(host.querySelector('[role="alert"]')!.textContent!, /PNG、JPEG、WebP/);
+  // An image still too large after preparing is not sent.
+  await paste([imageFile("large.png", 4 * 1024 * 1024 + 1)]);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploading(), 0);
+  assert.match(host.querySelector('[role="alert"]')!.textContent!, /4 MiB以下/);
+});
+
+test("copied text is pasted as text even when the clipboard also has a picture", async () => {
+  const { api, uploads } = uploadApi("# Draft\n");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: editor().state.doc.length } });
+  });
+  await paste([imageFile()], "a\tb");
+  assert.equal(uploads.length, 0);
+  assert.equal(editor().state.sliceDoc(), "# Draft\na\tb");
+});
+
+test("switching notes inserts and saves an image still uploading first", async () => {
+  const { api, uploads, writes } = uploadApi("# Draft\nbody");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: editor().state.doc.length } });
+  });
+  await paste([imageFile()]);
+  await click("新規ノート");
+  assert.equal(writes.length, 0);
+  assert.equal(editor().state.sliceDoc(), "# Draft\nbody");
+  await act(async () => {
+    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+  });
+  await act(async () => {});
+  assert.deepEqual(
+    writes.map((write) => write.markdown),
+    [`# Draft\nbody\n![画像](${asset(1)})\n`],
+  );
+  assert.equal(editor().state.sliceDoc(), "# ");
+});
+
+test("closing the page while an image is uploading into an unedited note asks first", async () => {
+  const { api, uploads } = uploadApi("# Draft\nbody");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  const close = () => {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(close(), false);
+  await paste([imageFile()]);
+  assert.equal(editor().state.sliceDoc(), "# Draft\nbody", "the note itself is unedited");
+  assert.equal(close(), true, "the image is not in the note yet");
+  await act(async () => {
+    uploads[0].response.resolve(Response.json({ error: "Too large." }, { status: 413 }));
+  });
+  assert.equal(close(), false);
+});
+
+test("an upload that never finishes is abandoned, so switching notes goes on", async () => {
+  fakeTimers();
+  const { api, uploads, writes } = uploadApi("# Draft\nbody");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await paste([imageFile()]);
+  await click("新規ノート");
+  await advance(attachTimeout - 1);
+  assert.equal(editor().state.sliceDoc(), "# Draft\nbody", "switching waits for the image");
+  await advance(1);
+  assert.equal(uploads.length, 1);
+  assert.equal(writes.length, 0);
+  assert.equal(editor().state.sliceDoc(), "# ");
+  assert.match(host.querySelector('[role="alert"]')!.textContent!, /時間がかかりすぎた/);
+});
+
+test("switching notes waits a bounded time for images and then asks before dropping one", async () => {
+  fakeTimers();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const { api, uploads, writes } = uploadApi("# Draft\nbody");
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: editor().state.doc.length } });
+  });
+  await paste([imageFile("a.png"), imageFile("b.png")]);
+  await click("新規ノート");
+  // Each image may take almost the whole timeout; the second is still uploading after the wait.
+  await advance(attachTimeout - 1_000);
+  await act(async () => {
+    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+  });
+  await advance(uploadWait - attachTimeout + 1_000);
+  assert.equal(confirm.mock.calls.length, 1);
+  assert.deepEqual(
+    writes.map((write) => write.markdown),
+    [`# Draft\nbody\n![画像](${asset(1)})\n`],
+    "the image already uploaded is saved",
+  );
+  assert.equal(editor().state.sliceDoc(), `# Draft\nbody\n![画像](${asset(1)})\n`);
+  assert.equal(uploading(), 1, "declining keeps the note and its upload");
+  assert.equal(editor().state.readOnly, false);
+  await act(async () => {
+    uploads[1].response.resolve(Response.json({ path: asset(2) }));
+  });
+  assert.equal(
+    editor().state.sliceDoc(),
+    `# Draft\nbody\n![画像](${asset(1)})\n![画像](${asset(2)})\n`,
+  );
+  confirm.mockRestore();
+});
+
+/** A newer version of a device copy arrives while an image is being uploaded into it. */
+async function uploadWhileChecking(uploaded: boolean) {
+  cacheNote(saved);
+  const newer = { ...saved, markdown: "# Draft\nfrom another device", sha: "2".repeat(40) };
+  const read = deferred<Response>();
+  const { api, uploads } = uploadApi(saved.markdown, read.promise);
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await act(async () => {
+    editor().dispatch({ selection: { anchor: editor().state.doc.length } });
+  });
+  await paste([imageFile()]);
+  await act(async () => {
+    read.resolve(Response.json(newer));
+  });
+  assert.equal(editor().state.sliceDoc(), saved.markdown);
+  assert.equal(uploading(), 1, "the image's place is kept while it uploads");
+  assert.equal(
+    host.querySelector('[role="alert"]')?.textContent,
+    undefined,
+    "nothing is decided yet",
+  );
+  await act(async () => {
+    uploads[0].response.resolve(
+      uploaded
+        ? Response.json({ path: asset(1) })
+        : Response.json({ error: "Too large." }, { status: 413 }),
+    );
+  });
+  return { newer, alert: host.querySelector('[role="alert"]')!.textContent! };
+}
+
+test("a newer version replaces an unedited device copy once the image uploaded into it fails", async () => {
+  const { newer, alert } = await uploadWhileChecking(false);
+  assert.equal(editor().state.sliceDoc(), newer.markdown);
+  assert.doesNotMatch(alert, /別の場所で更新されています/);
+});
+
+test("an image uploaded into an outdated device copy is kept and autosave stops", async () => {
+  const { alert } = await uploadWhileChecking(true);
+  assert.equal(editor().state.sliceDoc(), `${saved.markdown}\n![画像](${asset(1)})\n`);
+  assert.match(alert, /別の場所で更新されています/);
+});
+
+function palette(docs: { id: string; title: string }[], searches: string[]) {
+  const api = client("https://app.test", {}, async (url) => {
+    searches.push(new URL(String(url)).searchParams.get("q")!);
+    return Response.json({ items: [], next: null });
+  });
+  return createElement(NotePalette, {
+    api,
+    docs,
+    open: true,
+    loading: false,
+    error: "",
+    onClose() {},
+    onSelect() {},
+  });
+}
+async function key(target: Element, init: KeyboardEventInit) {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  await act(async () => {
+    target.dispatchEvent(event);
+  });
+  return event;
+}
+
+test("Tab in the note switcher turns full-text search on and off; Shift+Tab moves the focus", async () => {
+  await mount(palette([{ id: saved.id, title: "Draft" }], []));
+  const field = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const mode = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  const hint = () => document.getElementById(field.getAttribute("aria-describedby")!)!.textContent;
+  assert.match(hint()!, /Tab で本文も検索/);
+  assert.equal((await key(field, { key: "Tab" })).defaultPrevented, true);
+  assert.equal(mode.checked, true);
+  assert.equal(field.getAttribute("aria-label"), "本文も検索");
+  assert.match(hint()!, /Tab でタイトルだけ検索/);
+  assert.equal((await key(field, { key: "Tab", shiftKey: true })).defaultPrevented, false);
+  assert.equal(mode.checked, true);
+  await key(field, { key: "Tab" });
+  assert.equal(mode.checked, false);
+});
+
+test("a query without matching titles offers to search the text", async () => {
+  fakeTimers();
+  const searches: string[] = [];
+  await mount(palette([{ id: saved.id, title: "Draft" }], searches));
+  const field = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const mode = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  await input(field, "Dra");
+  assert.equal(host.querySelector(".palette-action"), null, "titles match");
+  await input(field, "本文の言葉");
+  const offer = host.querySelector<HTMLButtonElement>(".palette-action")!;
+  assert.equal(offer.textContent, "本文を検索: 本文の言葉");
+  assert.ok(offer.classList.contains("active"));
+  assert.equal(host.querySelector(".palette-empty"), null);
+  await key(field, { key: "Enter" });
+  assert.equal(mode.checked, true);
+  assert.equal(field.value, "本文の言葉");
+  await advance(200);
+  assert.deepEqual(searches, ["本文の言葉"]);
+  assert.equal(host.querySelector(".palette-action"), null);
+  // Clicking the row does the same.
+  await key(field, { key: "Tab" });
+  assert.equal(mode.checked, false);
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>(".palette-action")!.click();
+  });
+  assert.equal(mode.checked, true);
+  assert.equal(field.value, "本文の言葉");
 });

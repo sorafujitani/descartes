@@ -42,6 +42,8 @@ export {
 export type { Span } from "./edit.ts";
 export const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+/** An image upload that has not finished by then is abandoned, so nothing waits for it forever. */
+export const attachTimeout = 60_000;
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -153,11 +155,30 @@ export function client(
         ...(keepalive ? { keepalive: true } : {}),
       });
     },
-    attach: (file: File) =>
-      request<{ path: string }>("assets", {
-        method: "POST",
-        headers: { "X-Descartes-Write": "1" },
-        body: file,
-      }),
+    /**
+     * Rejects with a `TimeoutError` after `attachTimeout`, or with the reason of `signal`. The timer
+     * is a plain timeout (not `AbortSignal.timeout`) so that tests can control it.
+     */
+    async attach(file: File, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new DOMException("Image upload timed out.", "TimeoutError")),
+        attachTimeout,
+      );
+      const abort = () => controller.abort(signal?.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      try {
+        return await request<{ path: string }>("assets", {
+          method: "POST",
+          headers: { "X-Descartes-Write": "1" },
+          body: file,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
+    },
   };
 }

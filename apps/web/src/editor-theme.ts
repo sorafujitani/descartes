@@ -162,6 +162,14 @@ export const noteTheme = EditorView.theme(
     },
     ".cm-completed-task": { color: "var(--color-text-muted)", textDecoration: "line-through" },
     ".cm-note-image": { maxWidth: "min(100%, 320px)", maxHeight: "240px", verticalAlign: "middle" },
+    ".cm-image-uploading": {
+      display: "inline-block",
+      padding: "0.1em 0.5em",
+      border: "1px dashed var(--color-border, #2d333b)",
+      borderRadius: "4px",
+      color: "var(--color-text-muted)",
+      fontSize: "0.85em",
+    },
   },
   { dark: true },
 );

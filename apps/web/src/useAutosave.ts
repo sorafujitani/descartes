@@ -7,9 +7,12 @@ export const blank = "# ";
 /**
  * Autosave waits for a pause in typing, but never leaves continuous typing unsaved for longer than
  * the maximum delay. Every save is a Git commit, and GitHub limits content-creating requests
- * (roughly 80 per minute and 500 per hour), so saves are coalesced instead of sent per keystroke.
+ * (roughly 80 per minute and 500 per hour), so saves are coalesced instead of sent per keystroke,
+ * and the delays are long enough that a writing session makes few commits. Nothing waits for them
+ * when it matters: leaving the window, hiding or closing the page, switching notes and ⌘S save
+ * at once.
  */
-export const autosaveTiming = { idle: 4_000, max: 45_000, retry: 30_000, verify: 5_000 };
+export const autosaveTiming = { idle: 10_000, max: 60_000, retry: 30_000, verify: 5_000 };
 const untitled = "1行目に「# タイトル」を入力してください。";
 
 type Writing = {
@@ -32,6 +35,7 @@ export function useAutosave({
   upsert,
   text,
   dirty,
+  uploading,
   latestText,
   currentRef,
   operation,
@@ -44,9 +48,11 @@ export function useAutosave({
   upsert: (doc: Document) => void;
   text: string;
   dirty: boolean;
+  /** An image is being uploaded into the note; closing the page would lose it, so it warns too. */
+  uploading: boolean;
   latestText: RefObject<string>;
   currentRef: RefObject<Document | undefined>;
-  /** Set while a blocking operation (loading, switching, uploading) runs; autosave waits. */
+  /** Set while a blocking operation (loading, switching) runs; autosave waits. */
   operation: RefObject<boolean>;
   setCurrent: Dispatch<SetStateAction<Document | undefined>>;
   setError: Dispatch<SetStateAction<string>>;
@@ -195,16 +201,18 @@ export function useAutosave({
     pausedRef.current = false;
   }
   useEffect(() => {
-    if (!dirty) return;
+    // Registered only when needed: a beforeunload listener can keep the page out of the back/forward cache.
+    if (!dirty && !uploading) return;
     const warn = (e: BeforeUnloadEvent) => {
-      // Start saving immediately, but still warn: the save is not confirmed until it is acknowledged.
+      // Start saving immediately, but still warn: the save is not confirmed until it is acknowledged,
+      // and an image being uploaded is not in the text yet.
       autosaveRef.current(true);
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  }, [dirty, uploading]);
   useEffect(() => {
     if (!dirty) {
       dirtySince.current = null;

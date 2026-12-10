@@ -94,7 +94,10 @@ type Props = {
 };
 /**
  * The note switcher (⌘P): a search field over the notes, recently opened ones first, with an
- * optional full-text search. Keyboard: type to filter, ↑↓ to choose, Return to open, Esc to close.
+ * optional full-text search. Keyboard: type to filter, ↑↓ to choose, Return to open, Tab to
+ * switch full-text search on or off, Esc to close. Shift+Tab still moves the focus, so the
+ * checkbox and buttons stay reachable from the keyboard. When no title matches, the only row
+ * offers to search the text instead.
  */
 export const NotePalette = memo(function NotePalette({
   api,
@@ -170,6 +173,12 @@ export const NotePalette = memo(function NotePalette({
     ].filter((section) => section.rows.length);
   }, [open, indexed, deferred, fullText, matches, recent]);
   const rows = useMemo(() => sections.flatMap((section) => section.rows), [sections]);
+  /** No title matches the query: offer full-text search in place of an empty list. */
+  const offerFullText = open && !fullText && Boolean(deferred.trim()) && !rows.length;
+  const searchText = () => {
+    setFullText(true);
+    field.current?.focus();
+  };
   const highlighted = rows[active]?.id;
   useEffect(() => {
     if (!open || !highlighted || !onPreview) return;
@@ -230,12 +239,14 @@ export const NotePalette = memo(function NotePalette({
           ref={field}
           type="search"
           aria-label={fullText ? "本文も検索" : "ノートを検索"}
+          aria-describedby="palette-keys"
           placeholder={fullText ? "本文も検索…" : "ノートを検索…"}
           value={query}
           maxLength={200}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
+            // Keys that commit IME input are not commands; Safari reports them only as keyCode 229.
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const step = event.key === "ArrowDown" ? 1 : -1;
@@ -244,9 +255,21 @@ export const NotePalette = memo(function NotePalette({
               // Escape in the search field closes the switcher (not just clears the field).
               event.preventDefault();
               onClose();
+            } else if (
+              event.key === "Tab" &&
+              !event.shiftKey &&
+              !event.altKey &&
+              !event.ctrlKey &&
+              !event.metaKey
+            ) {
+              event.preventDefault();
+              setFullText((value) => !value);
             } else if (event.key === "Enter" && rows[active]) {
               event.preventDefault();
               choose(rows[active].id);
+            } else if (event.key === "Enter" && offerFullText) {
+              event.preventDefault();
+              searchText();
             }
           }}
         />
@@ -281,9 +304,16 @@ export const NotePalette = memo(function NotePalette({
             </ul>
           </li>
         ))}
+        {offerFullText && (
+          <li>
+            <button type="button" className="active palette-action" onClick={searchText}>
+              本文を検索: <span className="palette-title">{deferred.trim()}</span>
+            </button>
+          </li>
+        )}
       </ul>
       {(searchError || error) && <p role="alert">{searchError || error}</p>}
-      {!rows.length && !loading && searchDone && !searchError && !error && (
+      {!rows.length && !offerFullText && !loading && searchDone && !searchError && !error && (
         <p className="palette-empty">
           {query.trim() ? "見つかりません" : "ノートはまだありません"}
         </p>
@@ -292,7 +322,10 @@ export const NotePalette = memo(function NotePalette({
         <button type="button" onClick={() => choose()}>
           ＋ 新規ノート <kbd>⌘N</kbd>
         </button>
-        <small>↑↓ で選択 · Return で開く · Esc で閉じる</small>
+        <small id="palette-keys">
+          ↑↓ で選択 · Return で開く · Tab で{fullText ? "タイトルだけ検索" : "本文も検索"} · Esc
+          で閉じる
+        </small>
       </div>
     </dialog>
   );

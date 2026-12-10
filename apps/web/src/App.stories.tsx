@@ -213,6 +213,40 @@ export const SearchWithKeyboard: Story = {
   },
 };
 
+/** Tab switches the search to the note text; a query no title matches offers the same. */
+export const FullTextFromKeyboard: Story = {
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "ノート一覧" }));
+    const palette = await canvas.findByRole("dialog", { name: "ノート一覧" });
+    const contents = within(palette);
+    const mode = contents.getByRole("checkbox", { name: "本文も検索" });
+    await waitFor(() =>
+      expect(contents.getByRole("searchbox", { name: "ノートを検索" })).toHaveFocus(),
+    );
+    await contents.findByRole("button", { name: "読書ノート" });
+    await userEvent.keyboard("{Tab}");
+    await expect(mode).toBeChecked();
+    await expect(contents.getByRole("searchbox", { name: "本文も検索" })).toHaveFocus();
+    await userEvent.keyboard("{Tab}");
+    await expect(mode).not.toBeChecked();
+    // Words found only in a note's text: Return on the offered row searches the text.
+    await userEvent.keyboard("回帰テスト");
+    const offer = await contents.findByRole("button", { name: "本文を検索: 回帰テスト" });
+    await expect(offer).toHaveClass("active");
+    await expect(palette).not.toHaveTextContent("見つかりません");
+    await userEvent.keyboard("{Enter}");
+    await expect(mode).toBeChecked();
+    await expect(contents.getByRole("searchbox", { name: "本文も検索" })).toHaveValue("回帰テスト");
+    await waitFor(() => expect(contents.getByRole("button", { name: /仕事の記録/ })).toBeVisible());
+    // Clicking the row does the same and keeps typing in the search field.
+    await userEvent.keyboard("{Tab}");
+    await userEvent.click(await contents.findByRole("button", { name: "本文を検索: 回帰テスト" }));
+    await expect(mode).toBeChecked();
+    await expect(contents.getByRole("searchbox", { name: "本文も検索" })).toHaveFocus();
+  },
+};
+
 export const ListError: Story = {
   args: { initialId: null },
   loaders: [() => ({ mock: createMockApi({ listError: "文書一覧を読み込めませんでした。" }) })],
