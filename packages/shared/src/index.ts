@@ -1,12 +1,13 @@
 import { rankResults } from "./search.ts";
 
-export type Summary = { id: string; title: string };
+export type Summary = { id: string; title: string; pinned?: boolean };
 export type Document = Summary & { markdown: string; sha: string };
 export type Page<T> = { items: T[]; next: number | null };
 export type SearchResult = Summary & { snippet: string; rank: number };
+export type PinState = { id: string; pinned: boolean };
 export { matchDocument, normalizeSearch, rankResults, searchTerms } from "./search.ts";
 export const titleOf = (markdown: string) =>
-  /^#\s+(.+?)\s*$/.exec(markdown.split("\n", 1)[0])?.[1]?.trim() || "";
+  /^#\s+(.+?)\s*$/.exec(markdown.split("\n", 1)[0] ?? "")?.[1]?.trim() || "";
 export const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 export const imagePath = new RegExp("^\\.\\./assets/(" + uuid + "\\.(?:png|jpg|webp))$");
 export {
@@ -93,11 +94,20 @@ export function client(
     while (true) {
       signal?.throwIfAborted();
       const ask = cursor === 0 && seen?.etag ? { "If-None-Match": seen.etag } : undefined;
+      const init: RequestInit = {};
+      if (signal) init.signal = signal;
+      if (ask) init.headers = ask;
       const { data: page, res } = await exchange<Page<T>>(
         path + (path.includes("?") ? "&" : "?") + "cursor=" + cursor,
-        { signal, headers: ask },
+        init,
       );
-      if (seen) seen.etag = cursor === 0 ? (res.headers.get("ETag") ?? undefined) : undefined;
+      if (seen) {
+        if (cursor === 0) {
+          const etag = res.headers.get("ETag");
+          if (etag === null) delete seen.etag;
+          else seen.etag = etag;
+        } else delete seen.etag;
+      }
       // 304: the caller's list is still current.
       if (res.status === 304 && ask) return;
       if (
@@ -121,7 +131,10 @@ export function client(
     async list(signal?: AbortSignal): Promise<Summary[]> {
       const docs = new Map<string, Summary>();
       for await (const page of pages(signal)) for (const doc of page) docs.set(doc.id, doc);
-      return [...docs.values()].sort((a, b) => a.title.localeCompare(b.title));
+      return [...docs.values()].sort(
+        (a, b) =>
+          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.title.localeCompare(b.title),
+      );
     },
     async search(query: string, signal?: AbortSignal, onPage?: (items: SearchResult[]) => void) {
       let items: SearchResult[] = [];
@@ -136,7 +149,7 @@ export function client(
       return { items };
     },
     get: (id: string, signal?: AbortSignal) =>
-      request<Document>("docs/" + encodeURIComponent(id), { signal }),
+      request<Document>("docs/" + encodeURIComponent(id), signal ? { signal } : undefined),
     /**
      * `keepalive` lets a save started while the page is being hidden or closed finish. Browsers
      * reject keepalive bodies over 64 KiB, so larger documents fall back to an ordinary request.
@@ -180,5 +193,17 @@ export function client(
         signal?.removeEventListener("abort", abort);
       }
     },
+    remove: ({ id, sha }: Pick<Document, "id" | "sha">) =>
+      request<{ deleted: true }>("docs/" + encodeURIComponent(id), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+        body: JSON.stringify({ sha }),
+      }),
+    pin: (id: string, pinned: boolean) =>
+      request<PinState>("docs/" + encodeURIComponent(id) + "/pin", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+        body: JSON.stringify({ pinned }),
+      }),
   };
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { memo, useEffect, useRef, type RefObject } from "react";
 import type { EditCommand, NoteViewHandle } from "./NoteView";
 
 const actions: { command: EditCommand; label: string; path: string }[] = [
@@ -11,7 +11,7 @@ const actions: { command: EditCommand; label: string; path: string }[] = [
  * above the keyboard (iOS's own ^ v ✓ row cannot be extended by a web page). CSS shows the bar
  * only on touch devices with the editor focused.
  */
-export function EditToolbar({
+export const EditToolbar = memo(function EditToolbar({
   editor,
   disabled,
 }: {
@@ -23,7 +23,12 @@ export function EditToolbar({
     // `position: fixed` ignores the on-screen keyboard; follow the visible viewport instead.
     const viewport = window.visualViewport;
     const element = bar.current;
-    if (!viewport || !element) return;
+    if (
+      !viewport ||
+      !element ||
+      (window.matchMedia && !window.matchMedia("(hover: none) and (pointer: coarse)").matches)
+    )
+      return;
     const covered = () =>
       Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop));
     // iOS moves the visible viewport while scrolling and while the keyboard slides in, and
@@ -95,4 +100,4 @@ export function EditToolbar({
       ))}
     </div>
   );
-}
+});

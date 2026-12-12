@@ -14,7 +14,7 @@ export interface IndexStorage {
 export type IndexEntry = { id: string; sha: string; size?: number };
 export type IndexBlob = { sha: string; markdown: string };
 /** A listing of the current tree with the ETag GitHub sent for it, if it still describes it. */
-export type TreeSnapshot = { etag?: string; entries: IndexEntry[] };
+export type TreeSnapshot = { etag?: string; pinsSha?: string; entries: IndexEntry[] };
 /**
  * UTF-8 bytes of the largest body that is stored and full-text indexed; a larger one is stored
  * by title only (`markdown` NULL, empty search text), never matches a full-text query and still
@@ -50,8 +50,9 @@ const DROP = [
   "DROP TABLE IF EXISTS blobs",
   "DROP TABLE IF EXISTS tree_entries",
 ];
-// `meta` keys: the schema version, the ETag of `tree_entries`, and the warm mark.
+// `meta` keys: the schema version, the ETag and pins blob SHA of `tree_entries`, and the warm mark.
 const ETAG = "tree_etag";
+const PINS = "tree_pins";
 const WARM = "warm";
 
 type Row = {
@@ -107,16 +108,18 @@ const missingSql = (source: string) =>
 function searchSql(source: string, trigram: boolean) {
   const titleMatches = `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(${heading}, t.value) = 0)`;
   const matches = `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(b.search_text, t.value) = 0 AND instr(${heading}, t.value) = 0)`;
+  const pinned = "CASE WHEN e.id IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END";
   // The title is part of the body except for untitled notes, whose heading is their id.
   const fts = trigram
     ? "AND (b.rowid IN (SELECT rowid FROM blob_fts WHERE blob_fts MATCH ?) OR b.title = '')"
     : "";
   return `SELECT e.id AS id, CASE WHEN b.title = '' THEN e.id ELSE b.title END AS title,
     substr(b.markdown, CASE WHEN instr(b.markdown, char(10)) > 0 THEN instr(b.markdown, char(10)) + 1 ELSE length(b.markdown) + 1 END, 200) AS snippet,
-    CASE WHEN ${titleMatches} THEN 0 ELSE 1 END AS rank
+    CASE WHEN ${titleMatches} THEN 0 ELSE 1 END AS rank,
+    ${pinned} AS pinned
     FROM ${source} e JOIN blobs b ON b.sha = e.sha
     WHERE b.markdown IS NOT NULL AND ${matches} ${fts}
-    ORDER BY rank, title COLLATE NOCASE, id LIMIT 50`;
+    ORDER BY pinned DESC, rank, title COLLATE NOCASE, id LIMIT 50`;
 }
 const MISSING = { table: missingSql(SOURCES.table), json: missingSql(SOURCES.json) };
 const SEARCH = {
@@ -133,7 +136,7 @@ export class SearchIndex {
   /** False when FTS5 trigram tables cannot be created; queries then scan with instr(). */
   readonly fts: boolean;
   /** The listing `tree_entries` holds, so queries for it join the table instead of binding JSON. */
-  private published?: IndexEntry[];
+  private published: IndexEntry[] | undefined;
   private sql: SqlStorage;
   constructor(private storage: IndexStorage) {
     const sql = (this.sql = storage.sql);
@@ -187,22 +190,27 @@ export class SearchIndex {
   loadTree(): TreeSnapshot | undefined {
     const etag = this.meta(ETAG);
     if (etag === undefined) return undefined;
+    const pinsSha = this.meta(PINS);
     const entries = this.sql
       .exec<{ id: string; sha: string; size: number | null }>(
         "SELECT id, sha, size FROM tree_entries",
       )
       .toArray()
-      .map(({ id, sha, size }) => ({ id, sha, size: size ?? undefined }))
+      .map(({ id, sha, size }) => (size === null ? { id, sha } : { id, sha, size }))
       .sort(byId);
     this.published = entries;
-    return { etag, entries };
+    return {
+      etag,
+      ...(pinsSha === undefined ? {} : { pinsSha }),
+      entries,
+    };
   }
   /**
    * Stores a published listing. With `change` (an in-place update of `base` at one id) and the
    * table still holding `base`, only that row is written; otherwise the table is diffed, so
    * unchanged rows cost no writes either way.
    */
-  saveTree({ etag, entries }: TreeSnapshot, change?: { base: IndexEntry[]; id: string }) {
+  saveTree({ etag, pinsSha, entries }: TreeSnapshot, change?: { base: IndexEntry[]; id: string }) {
     const base = this.published;
     this.published = undefined;
     this.storage.transactionSync(() => {
@@ -231,6 +239,7 @@ export class SearchIndex {
         );
       }
       this.setMeta(ETAG, etag);
+      this.setMeta(PINS, pinsSha);
     });
     this.published = entries;
   }
@@ -244,7 +253,7 @@ export class SearchIndex {
     });
   }
   private changes() {
-    return this.sql.exec<{ n: number }>("SELECT changes() AS n").toArray()[0].n;
+    return this.sql.exec<{ n: number }>("SELECT changes() AS n").toArray()[0]?.n ?? 0;
   }
   /** Tree version of the last complete warm. */
   mark(): string | null {
@@ -322,19 +331,30 @@ export class SearchIndex {
    * Matches of `entries` for normalized `terms`: every term in the title or body, titles first.
    * Rows without a stored body never match, as before they were indexed at all.
    */
-  search(entries: IndexEntry[], terms: string[]): SearchResult[] {
+  search(entries: IndexEntry[], terms: string[], pinned: readonly string[] = []): SearchResult[] {
     if (!entries.length || !terms.length) return [];
     const { kind, params: tree } = this.source(entries);
     // Trigrams need three characters; shorter terms are matched by instr() alone.
     const long = this.fts
       ? terms.filter((term) => [...term].length >= 3 && !term.includes("\0"))
       : [];
-    const params: unknown[] = [JSON.stringify(terms), ...tree, JSON.stringify(terms)];
+    const params: unknown[] = [
+      JSON.stringify(terms),
+      JSON.stringify(pinned),
+      ...tree,
+      JSON.stringify(terms),
+    ];
     if (long.length)
       params.push(long.map((term) => '"' + term.replaceAll('"', '""') + '"').join(" AND "));
     return this.sql
-      .exec<SearchResult>(SEARCH[kind][long.length ? 1 : 0], ...params)
+      .exec<SearchResult & { pinned?: number }>(SEARCH[kind][long.length ? 1 : 0], ...params)
       .toArray()
-      .map(({ id, title, snippet, rank }) => ({ id, title, snippet, rank }));
+      .map(({ id, title, snippet, rank, pinned: isPinned }) => ({
+        id,
+        title,
+        snippet,
+        rank,
+        ...(isPinned ? { pinned: true } : {}),
+      }));
   }
 }

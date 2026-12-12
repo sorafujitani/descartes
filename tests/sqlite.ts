@@ -23,7 +23,9 @@ export class SqliteStorage implements IndexStorage {
         toArray: () => rows,
         one: () => {
           if (rows.length !== 1) throw new Error("Expected exactly one row.");
-          return rows[0];
+          const row = rows[0];
+          if (row === undefined) throw new Error("Expected exactly one row.");
+          return row;
         },
       };
     },

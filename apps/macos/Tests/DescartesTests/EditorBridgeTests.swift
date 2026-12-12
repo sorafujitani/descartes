@@ -122,6 +122,19 @@ final class EditorBridgeTests: XCTestCase {
     try await editor.until("typed below the title") { editor.book.text == "# daily\nメモ\ntask" }
   }
 
+  @MainActor func testLongNoteSplicesKeepEmojiAndUndoInSync() async throws {
+    let initial = "# Memo\n" + String(repeating: "長い日本語のメモ😀\n", count: 600)
+    let editor = try await EditorHarness(initial)
+    let position = initial.utf16.count
+    try await editor.type("牛乳🥛", at: position)
+    try await editor.until("appended") { editor.book.text == initial + "牛乳🥛" }
+    _ = try await editor.js("window.descartes.select(\(position), \(position + 2))")
+    editor.book.editor.run("bold")
+    try await editor.until("formatted") { editor.book.text == initial + "**牛乳**🥛" }
+    editor.book.editor.run("undo")
+    try await editor.until("undo") { editor.book.text == initial + "牛乳🥛" }
+  }
+
   @MainActor func testCRLFTitleAndListUseDocumentOffsets() async throws {
     let editor = try await EditorHarness("# 日誌\r\n本文")
     _ = try await editor.js(
@@ -352,6 +365,33 @@ final class VimCommandTests: XCTestCase {
       }
       let actual = try await editor.js("window.descartes.text()") as? String
       XCTAssertEqual(actual, expected, example.name)
+    }
+  }
+
+  @MainActor func testShiftCommandLeftStopsAfterANestedBulletInVimInsertMode() async throws {
+    try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
+    let key = Notebook.vimPreferenceKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    // Vim reveals the syntax of the caret line, so the line's visual start is after the indentation.
+    let markdown = "# T\n- 自分\n  - もっと多くの人"
+    let editor = try await EditorHarness(markdown)
+    try await editor.until("Vim enabled") { try await editor.count(".cm-vimMode") == 1 }
+    editor.window.makeFirstResponder(editor.view)
+    _ = try await editor.js("window.descartes.focus(); window.descartes.select(\(markdown.count), \(markdown.count))")
+    try editor.pressNative("A")
+    try await editor.until("Insert mode") { editor.book.vimMode == .insert }
+    let left = String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!))
+    let event = try XCTUnwrap(
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: editor.window.windowNumber,
+        context: nil, characters: left, charactersIgnoringModifiers: left, isARepeat: false,
+        keyCode: 123))
+    editor.window.sendEvent(event)
+    try await editor.until("selected the item text") {
+      try await editor.js("window.getSelection().toString()") as? String == "もっと多くの人"
     }
   }
 

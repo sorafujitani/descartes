@@ -104,12 +104,12 @@ test("images pasted at the same place keep their order, whichever upload finishe
         view as unknown as EditorView,
         [new File([], n + ".png")],
         view.state.doc.length,
-        () => answers[n].promise,
+        () => answers[n]!.promise,
         () => true,
       ),
     );
     for (const n of order) {
-      answers[n].resolve("AB"[n]);
+      answers[n]!.resolve("AB".charAt(n));
       await batches[n];
     }
     assert.equal(view.state.sliceDoc(), "# T\nend\n![画像](A)\n![画像](B)\n", `order ${order}`);

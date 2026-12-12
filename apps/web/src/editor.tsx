@@ -5,23 +5,15 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
-import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
-import { CodeMirror, getCM, vim } from "@replit/codemirror-vim";
+import type { Extension } from "@codemirror/state";
 import { caretBelowTitle, findMatch } from "@descartes/shared";
 import { NoteView, type EditCommand, type NoteViewHandle } from "./NoteView";
-import { revealModalSyntax } from "./live-markdown";
 import "@sorafujitani/document-design-system/tokens.css";
 import "@sorafujitani/document-design-system/theme.css";
 import "./style.css";
 import "./editor.css";
 
-type Message =
-  | { type: "ready" }
-  | { type: "save" }
-  | { type: "vim-mode"; mode: string }
-  | { type: "change"; revision: number; markdown: string; persist: boolean }
-  | { type: "found"; found: boolean };
+import { post } from "./native-message";
 export type EditorBridge = {
   /**
    * Shows another note (or a reloaded one): a fresh editor with its own undo history. Without
@@ -39,73 +31,35 @@ export type EditorBridge = {
   focus(): void;
   /** For tests and automation. */
   text(): string;
+  snapshot(): void;
   select(start: number, end: number): void;
 };
 declare global {
   interface Window {
     descartes?: EditorBridge;
-    webkit?: { messageHandlers?: { descartes?: { postMessage(message: Message): void } } };
   }
 }
-const post = (message: Message) => window.webkit?.messageHandlers?.descartes?.postMessage(message);
 
-// :w uses the same save path as ⌘S; the embedded editor does not own the document on disk.
-CodeMirror.commands.save = () => post({ type: "save" });
-const outsideInsertMode = (view: EditorView) => getCM(view)?.state.vim?.insertMode === false;
-const setVimTextEntry = StateEffect.define<boolean>();
-const vimTextEntry = StateField.define({
-  create: () => false,
-  update(canType, transaction) {
-    for (const effect of transaction.effects) {
-      if (effect.is(setVimTextEntry)) canType = effect.value;
-    }
-    return canType;
-  },
-  // WebKit can let the macOS input method insert text without an actionable keydown.
-  // In Normal and Visual modes keep the editor focusable, but don't expose a text input.
-  // This only controls the DOM: Vim commands can still change the document.
-  provide: (field) => Prec.high(EditorView.editable.from(field)),
-});
-const vimKeyboard = [
-  vim(),
-  vimTextEntry,
-  EditorView.contentAttributes.of({ tabindex: "0" }),
-  EditorState.allowMultipleSelections.of(true),
-  revealModalSyntax.of(true),
-  // Unmapped keys can reach the normal Markdown keymap. Don't insert tabs or line breaks there
-  // in Normal or Visual mode; modified app shortcuts such as ⌘Return still pass through.
-  keymap.of(
-    ["Tab", "Shift-Tab", "Enter", "Shift-Enter"].map((key) => ({ key, run: outsideInsertMode })),
-  ),
-  ViewPlugin.fromClass(
-    class {
-      private readonly cm;
-      private readonly report = ({ mode, subMode }: { mode: string; subMode?: string }) => {
-        // A mode change may be triggered by a selection update, so do not dispatch reentrantly.
-        queueMicrotask(() => {
-          const vimState = this.cm?.state.vim;
-          if (!vimState) return;
-          if (this.view.state.field(vimTextEntry, false) !== vimState.insertMode) {
-            this.view.dispatch({ effects: setVimTextEntry.of(vimState.insertMode) });
-          }
-          post({ type: "vim-mode", mode: subMode || mode });
-        });
-      };
-      constructor(private readonly view: EditorView) {
-        this.cm = getCM(view);
-        this.cm?.on("vim-mode-change", this.report);
-        this.report({ mode: "normal" });
-      }
-      destroy() {
-        this.cm?.off("vim-mode-change", this.report);
-      }
-    },
-  ),
-];
-
+const noVim: Extension = [];
 function EditorApp() {
   const [note, setNote] = useState({ markdown: "# ", key: 0, caret: 2, revision: -1 });
   const [options, setOptions] = useState({ readOnly: false, raw: false, vimEnabled: false });
+  const [vimKeyboard, setVimKeyboard] = useState<Extension>();
+  useEffect(() => {
+    if (!options.vimEnabled || vimKeyboard) return;
+    let active = true;
+    void import("./vim-keyboard").then(
+      (module) => {
+        if (active) setVimKeyboard(module.vimKeyboard);
+      },
+      () => {
+        if (active) post({ type: "vim-error" });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [options.vimEnabled, vimKeyboard]);
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
   const [missing, setMissing] = useState(false);
@@ -128,8 +82,17 @@ function EditorApp() {
   }
   const findRef = useRef(find);
   findRef.current = find;
+  const revision = useRef(note.revision);
+  revision.current = note.revision;
   useEffect(() => {
     window.descartes = {
+      snapshot: () =>
+        post({
+          type: "change",
+          revision: revision.current,
+          markdown: editor.current?.value ?? "",
+          persist: false,
+        }),
       load(markdown, caret, revision) {
         setMissing(false);
         setNote((current) => ({
@@ -194,9 +157,12 @@ function EditorApp() {
           ref={editor}
           markdown={note.markdown}
           focusAt={note.caret}
-          readOnly={options.readOnly}
+          readOnly={options.readOnly || (options.vimEnabled && !vimKeyboard)}
           raw={options.raw}
-          keyboardExtension={options.vimEnabled && !options.readOnly ? vimKeyboard : undefined}
+          keyboardExtension={
+            options.vimEnabled && !options.readOnly && vimKeyboard ? vimKeyboard : noVim
+          }
+          onPatch={(patch) => post({ type: "change", revision: note.revision, ...patch })}
           assetUrl={(name) => "asset/" + name}
           onChange={(markdown, persist) =>
             post({ type: "change", revision: note.revision, markdown, persist: !!persist })

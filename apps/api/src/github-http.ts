@@ -25,6 +25,8 @@ export function githubHttp(
         ...init?.headers,
       },
     });
+    if (init?.method === "DELETE" && (res.status === 409 || res.status === 422))
+      fail(409, "ノートが更新されています。開き直してから削除してください。");
     if (res.status === 409 || (res.status === 422 && init?.method === "PUT"))
       fail(409, "保存が競合しました。下書きをコピーして最新版を開いてください。");
     if (res.status === 404) fail(404, "文書またはリポジトリが見つかりません。");
@@ -44,6 +46,7 @@ export async function graphqlBlobs(
   shas: string[],
 ): Promise<(string | undefined)[]> {
   const [owner, name] = repository.split("/");
+  if (!owner || !name) fail(502, "GitHub request failed.");
   const query = `query($owner: String!, $name: String!, ${shas
     .map((_, i) => `$b${i}: GitObjectID!`)
     .join(", ")}) { repository(owner: $owner, name: $name) { ${shas

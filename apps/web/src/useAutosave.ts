@@ -1,5 +1,6 @@
 import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { messageOf, titleOf, ApiError, type client, type Document } from "@descartes/shared";
+import { clearDraft, saveDraft } from "./draftCache";
 import { rememberNote } from "./NotePalette";
 
 /** The text of a new, empty note. */
@@ -18,6 +19,8 @@ const untitled = "1行目に「# タイトル」を入力してください。";
 type Writing = {
   draft: string;
   again: boolean;
+  /** The draft identity captured when this request started. */
+  draftKey: string;
   /** The next request must outlive the page, which is being hidden or closed. */
   keepalive: boolean;
   /** Ends a wait for the cached copy's check, so a save for a page being left is sent at once. */
@@ -43,6 +46,8 @@ export function useAutosave({
   setError,
   onSaved,
   verifying,
+  draftKey,
+  draftBase,
 }: {
   api: ReturnType<typeof client>;
   upsert: (doc: Document) => void;
@@ -57,15 +62,20 @@ export function useAutosave({
   setCurrent: Dispatch<SetStateAction<Document | undefined>>;
   setError: Dispatch<SetStateAction<string>>;
   /** Called for every acknowledged save, also when another document is shown by then. */
-  onSaved: (doc: Document) => void;
+  onSaved: (doc: Document, markdown: string, draftKey: string) => void;
   /**
    * Pending while the shown note's cached copy is being checked. Saves wait for it, but at most
    * `autosaveTiming.verify`, and a save for a page being left does not wait at all.
    */
   verifying: () => Promise<void> | undefined;
+  /** The current note base, captured as a prop so a draft can be restored after a reload. */
+  draftKey: string;
+  draftBase: Document | undefined;
 }) {
   /** Incremented whenever another document is shown, so late save responses cannot apply to it. */
   const session = useRef(0);
+  const currentKey = useRef(draftKey);
+  currentKey.current = draftKey;
   /** A conflict stops autosave until an explicit save succeeds or another document is opened. */
   const pausedRef = useRef(false);
   const writing = useRef<Writing | null>(null);
@@ -99,11 +109,13 @@ export function useAutosave({
       return active.promise;
     }
     if (!unsaved()) return Promise.resolve(true);
+    if (pausedRef.current) return Promise.resolve(false);
     let hurry!: () => void;
     const hurried = new Promise<void>((resolve) => (hurry = resolve));
     const state: Writing = {
       draft: latestText.current,
       again: false,
+      draftKey: currentKey.current,
       keepalive,
       hurry,
       promise: Promise.resolve(true),
@@ -139,7 +151,7 @@ export function useAutosave({
           state.keepalive = false;
           const doc = await api.save(draft, base, options);
           upsert(doc);
-          onSaved(doc);
+          onSaved(doc, draft, state.draftKey);
           rememberNote(doc.id);
           if (owner !== session.current) return true;
           currentRef.current = doc;
@@ -203,6 +215,30 @@ export function useAutosave({
     session.current++;
     pausedRef.current = false;
   }
+  const persistedKey = useRef<string | undefined>(undefined);
+  const checkpoint = useRef<(() => void) | undefined>(undefined);
+  const checkpointTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  function persistNow() {
+    clearTimeout(checkpointTimer.current);
+    checkpointTimer.current = undefined;
+    checkpoint.current?.();
+    checkpoint.current = undefined;
+  }
+  useEffect(() => {
+    if (!dirty) {
+      checkpoint.current = undefined;
+      if (persistedKey.current === draftKey) clearDraft(draftKey);
+      persistedKey.current = undefined;
+      return;
+    }
+    checkpoint.current = () => {
+      if (latestText.current !== text || currentRef.current !== draftBase) return;
+      if (saveDraft(draftKey, text, draftBase)) persistedKey.current = draftKey;
+      else setError((error) => error || "この端末に下書きを保存できませんでした。");
+    };
+    // A bounded throttle avoids synchronously serializing every draft on each IME update.
+    checkpointTimer.current ??= setTimeout(persistNow, 350);
+  }, [draftBase, draftKey, dirty, text]);
   useEffect(() => {
     // Registered only when needed: a beforeunload listener can keep the page out of the back/forward cache.
     if (!dirty && !uploading && !writing.current) return;
@@ -210,6 +246,7 @@ export function useAutosave({
       if (!uploading && !unsaved()) return;
       // Start saving immediately, but still warn: the save is not confirmed until it is acknowledged,
       // and an image being uploaded is not in the text yet.
+      persistNow();
       autosaveRef.current(true);
       e.preventDefault();
       e.returnValue = "";
@@ -231,11 +268,17 @@ export function useAutosave({
   }, [text, dirty]);
   useEffect(() => {
     // Leaving the window, hiding the tab (the last reliable moment on mobile) or closing it saves now.
-    const now = () => autosaveRef.current();
-    const hidden = () => {
-      if (document.visibilityState === "hidden") autosaveRef.current(true);
+    const now = () => {
+      persistNow();
+      autosaveRef.current();
     };
-    const leaving = () => autosaveRef.current(true);
+    const leaving = () => {
+      persistNow();
+      autosaveRef.current(true);
+    };
+    const hidden = () => {
+      if (document.visibilityState === "hidden") leaving();
+    };
     window.addEventListener("blur", now);
     document.addEventListener("visibilitychange", hidden);
     window.addEventListener("pagehide", leaving);
@@ -243,8 +286,10 @@ export function useAutosave({
       window.removeEventListener("blur", now);
       document.removeEventListener("visibilitychange", hidden);
       window.removeEventListener("pagehide", leaving);
+      clearTimeout(checkpointTimer.current);
+      checkpointTimer.current = undefined;
       clearTimeout(timer.current);
     };
   }, []);
-  return { flush, save, unsaved, startSession, pause };
+  return { flush, save, unsaved, startSession, pause, waitForSave: () => writing.current?.promise };
 }

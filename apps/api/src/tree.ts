@@ -35,12 +35,12 @@ export function documentTree(
 ) {
   // Only the docs subtree is listed, so screenshots in assets/ can never make the tree truncate.
   const docsTree = "/git/trees/" + encodeURIComponent(branch + ":docs");
-  let tree: { entries: Entry[]; etag?: string; expires: number } | undefined;
+  let tree: { snapshot: TreeSnapshot; etag?: string; expires: number } | undefined;
   let generation = 0;
   // The stored snapshot predates this adapter, so it is only a revalidation base, and only once:
   // after a write it is never consulted again.
   let restore = persisted !== undefined;
-  const loading = new SingleFlight<"tree", Entry[], number>();
+  const loading = new SingleFlight<"tree", TreeSnapshot, number>();
   return {
     invalidate() {
       generation++;
@@ -57,25 +57,34 @@ export function documentTree(
       generation++;
       restore = false;
       if (!tree) return;
-      const base = tree.entries;
+      const base = tree.snapshot.entries;
       const entries = base.filter((e) => e.id !== id);
       if (entry) {
         const at = entries.findIndex((e) => e.id.localeCompare(id) > 0);
         entries.splice(at < 0 ? entries.length : at, 0, entry);
       }
       // Other documents may still change externally, so the TTL is not extended.
-      tree = { entries, expires: tree.expires };
-      persisted?.save({ entries }, { base, id });
+      const snapshot: TreeSnapshot =
+        tree.snapshot.pinsSha === undefined
+          ? { entries }
+          : { entries, pinsSha: tree.snapshot.pinsSha };
+      tree = { snapshot, expires: tree.expires };
+      persisted?.save(snapshot, { base, id });
     },
-    async read(): Promise<Entry[]> {
-      if (tree && tree.expires > now()) return tree.entries;
+    async read(): Promise<TreeSnapshot> {
+      if (tree && tree.expires > now()) return tree.snapshot;
       const version = generation;
       return loading.run("tree", version, async () => {
-        let previous: { entries: Entry[]; etag?: string } | undefined = tree;
+        let previous: { snapshot: TreeSnapshot; etag?: string } | undefined = tree;
         if (!previous && restore && persisted) {
           restore = false;
           try {
-            previous = persisted.load();
+            const stored = persisted.load();
+            if (stored)
+              previous =
+                stored.etag === undefined
+                  ? { snapshot: stored }
+                  : { snapshot: stored, etag: stored.etag };
           } catch {
             previous = undefined;
           }
@@ -91,33 +100,44 @@ export function documentTree(
           await call("/git/trees/" + encodeURIComponent(branch));
         }
         const notModified = response?.status === 304 && previous !== undefined;
-        let entries: Entry[];
-        if (notModified) entries = previous!.entries;
+        let snapshot: TreeSnapshot;
+        if (notModified && previous) snapshot = previous.snapshot;
         else {
           const data = response ? await response.json() : { tree: [] };
           if (data.truncated) fail(503, "Repository tree is too large.");
-          entries = [];
+          const entries: Entry[] = [];
+          let pinsSha: string | undefined;
           for (const f of data.tree as {
             path: string;
             sha: string;
             type: string;
             size?: number;
           }[]) {
+            if (f.type === "blob" && f.path === "pins.json") {
+              pinsSha = f.sha;
+              continue;
+            }
             const id = f.type === "blob" && docPath.exec("docs/" + f.path)?.[1];
-            if (id) entries.push({ id, sha: f.sha, size: f.size });
+            if (id)
+              entries.push(
+                f.size === undefined ? { id, sha: f.sha } : { id, sha: f.sha, size: f.size },
+              );
           }
           entries.sort((a, b) => a.id.localeCompare(b.id));
+          snapshot = pinsSha === undefined ? { entries } : { entries, pinsSha };
         }
         if (version === generation) {
-          const etag = response?.headers.get("ETag") ?? (notModified ? previous?.etag : undefined);
-          tree = { entries, etag, expires: now() + TREE_TTL };
+          const etag =
+            response?.headers.get("ETag") ?? (notModified && previous ? previous.etag : undefined);
+          tree = { snapshot, ...(etag === undefined ? {} : { etag }), expires: now() + TREE_TTL };
           // After a 304 the listing is the one already stored.
           if (!notModified) {
-            persisted?.save({ etag, entries });
-            fetched(entries);
+            const stored = etag === undefined ? snapshot : { ...snapshot, etag };
+            persisted?.save(stored);
+            fetched(snapshot.entries);
           }
         }
-        return entries;
+        return snapshot;
       });
     },
   };

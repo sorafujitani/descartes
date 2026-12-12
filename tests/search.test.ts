@@ -9,9 +9,14 @@ test("Unicode-normalized multi-term search matches titles and body and ranks tit
   assert.deepEqual(terms, ["api", "保存"]);
   const body = matchDocument("1", "ノート", "# ノート\nAPIの保存を改善", terms)!;
   const title = matchDocument("2", "API 保存", "# API 保存\n実装", terms)!;
+  const pinnedBody = matchDocument("3", "メモ", "# メモ\nAPIの保存手順", terms, true)!;
   assert.equal(body.snippet, "APIの保存を改善");
   assert.equal(matchDocument("3", "API", "# API\n描画", terms), undefined);
-  assert.equal(rankResults([body, title])[0].id, "2");
+  assert.equal(rankResults([body, title])[0]?.id, "2");
+  assert.deepEqual(
+    rankResults([body, title, pinnedBody]).map((item) => item.id),
+    ["3", "2", "1"],
+  );
   assert.equal(matchDocument("1", "Note", "# Note", []), undefined);
 });
 
@@ -21,10 +26,10 @@ test("search endpoint uses the same matcher in demo, supports rename, and reject
   const api = client("https://app.test", {}, async (input, init) =>
     route(new Request(String(input), init), store),
   );
-  assert.equal((await api.search("NEEDLE 日本語")).items[0].id, doc.id);
+  assert.equal((await api.search("NEEDLE 日本語")).items[0]?.id, doc.id);
   await api.save("# Renamed\n別の内容", doc);
   assert.equal((await api.search("needle")).items.length, 0);
-  assert.equal((await api.search("renamed")).items[0].title, "Renamed");
+  assert.equal((await api.search("renamed")).items[0]?.title, "Renamed");
   await assert.rejects(api.search("x".repeat(201)), { status: 400 });
   assert.equal((await api.search("  ")).items.length, 0);
 });
@@ -39,7 +44,7 @@ test("search follows empty intermediate scan pages and progressively ranks a glo
   const counts: number[] = [];
   const result = await api.search("needle", undefined, (items) => counts.push(items.length));
   assert.deepEqual(counts, [0, 0, 1]);
-  assert.equal(result.items[0].id, wanted.id);
+  assert.equal(result.items[0]?.id, wanted.id);
   for (let i = 0; i < 64; i++) await store.save(crypto.randomUUID(), `# Match ${i}\nbody`);
   assert.equal((await api.search("body")).items.length, 50);
 });

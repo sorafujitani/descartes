@@ -4,6 +4,7 @@ import SwiftUI
 struct NoteWindow: View {
   @ObservedObject var book: Notebook
   var showActions: () -> Void = {}
+  var deleteNote: () -> Void = {}
   @AppStorage("windowTransparency") private var transparency = 0.28
   @State private var appearanceOpen = false
   @State private var hovering = false
@@ -12,7 +13,7 @@ struct NoteWindow: View {
       ZStack {
         Text(book.title.isEmpty ? "新規ノート" : book.title)
           // Wide enough for the toolbar on the right, so a narrow window never overlaps the title.
-          .lineLimit(1).truncationMode(.tail).padding(.horizontal, 140)
+          .lineLimit(1).truncationMode(.tail).padding(.horizontal, 165)
           .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         HStack(spacing: 8) {
           Spacer()
@@ -48,6 +49,19 @@ struct NoteWindow: View {
           } label: {
             Image(systemName: "plus")
           }.help("新規 (⌘N)").accessibilityLabel("新規")
+          Button {
+            book.togglePin()
+          } label: {
+            Image(systemName: book.isPinned ? "pin.fill" : "pin")
+              .foregroundStyle(
+                book.isPinned ? Color(nsColor: Theme.accent) : Color(nsColor: Theme.text))
+          }
+          .help(book.isPinned ? "ピン留めを解除 (⌘⌥P)" : "ノートをピン留め (⌘⌥P)")
+          .accessibilityLabel(book.isPinned ? "ピン留めを解除" : "ノートをピン留め")
+          .disabled(!book.canPin)
+          Button(action: deleteNote) { Image(systemName: "trash") }
+            .help("ノートを削除 (⌘⇧D)").accessibilityLabel("ノートを削除")
+            .disabled(!book.canDelete)
         }.padding(.trailing, 14).opacity(hovering ? 1 : 0.45).disabled(book.busy)
       }.frame(height: 38).onHover { hovering = $0 }
       Editor(book: book).frame(
@@ -110,15 +124,55 @@ struct NoteWindow: View {
     // after this, the window opens at the size and place where it was last closed.
     window.setFrameAutosaveName(book.demo ? "DescartesDemoWindow" : "DescartesWindow")
     window.contentView = NSHostingView(
-      rootView: NoteWindow(book: book, showActions: { [weak self] in self?.showActions() }))
+      rootView: NoteWindow(
+        book: book, showActions: { [weak self] in self?.showActions() },
+        deleteNote: { [weak self] in self?.deleteNote() }))
     window.delegate = self
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+    // Offer recovery before a network read can replace the editor.
+    for draft in book.recoverableDrafts {
+      let alert = NSAlert()
+      let title = Notebook.title(of: draft.markdown)
+      alert.messageText = "未保存の下書きを復元しますか？"
+      alert.informativeText = (title.isEmpty ? "新規ノート" : title) + " · " + draft.updatedAt.formatted()
+      alert.addButton(withTitle: "復元")
+      alert.addButton(withTitle: "あとで")
+      alert.addButton(withTitle: "下書きを破棄")
+      switch alert.runModal() {
+      case .alertFirstButtonReturn:
+        if book.restoreDraft(draft) {
+          book.refreshList()
+          return
+        }
+      case .alertThirdButtonReturn: book.discardDraft(draft)
+      default: break
+      }
+    }
     book.start()
   }
   @objc func newNote() { book.new() }
   @objc func searchNotes() { book.browse() }
   @objc func saveNote() { book.save() }
+  @objc func togglePin() {
+    guard let window, window.isKeyWindow, window.attachedSheet == nil else { return }
+    book.togglePin()
+  }
+  @objc func deleteNote() {
+    guard let window, window.isKeyWindow, window.attachedSheet == nil else { return }
+    Task {
+      await book.deleteCurrent { document, dirty in
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "「\(document.title)」を削除しますか？"
+        if dirty { alert.informativeText = "保存されていない変更も破棄されます。" }
+        let cancel = alert.addButton(withTitle: "キャンセル")
+        cancel.keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "削除").keyEquivalent = ""
+        return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
+      }
+    }
+  }
   @objc func codeOrEdit() { book.editor.run("code") }
   /// Editing commands run in the editor page; when it has focus, its own shortcuts handle the
   /// keys first and these menu items serve mouse use and the ⌘K panel.
@@ -141,6 +195,13 @@ struct NoteWindow: View {
     book.editor.focus()
   }
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    if item.action == #selector(togglePin) {
+      item.title = book.isPinned ? "ピン留めを解除" : "ノートをピン留め"
+      return book.canPin && window?.isKeyWindow == true && window?.attachedSheet == nil
+    }
+    if item.action == #selector(deleteNote) {
+      return book.canDelete && window?.isKeyWindow == true && window?.attachedSheet == nil
+    }
     if item.action == #selector(toggleVim) {
       item.state = book.vimEnabled ? .on : .off
       return !book.busy && !book.picking
@@ -226,6 +287,14 @@ struct NoteWindow: View {
     ] {
       file.addItem(withTitle: name, action: action, keyEquivalent: key).target = self
     }
+    let pin = file.addItem(
+      withTitle: "ノートをピン留め", action: #selector(togglePin), keyEquivalent: "p")
+    pin.keyEquivalentModifierMask = [.command, .option]
+    pin.target = self
+    let delete = file.addItem(
+      withTitle: "ノートを削除…", action: #selector(deleteNote), keyEquivalent: "d")
+    delete.keyEquivalentModifierMask = [.command, .shift]
+    delete.target = self
     file.addItem(
       withTitle: "ウィンドウを閉じる", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     let edit = submenu("Edit")
@@ -305,6 +374,7 @@ struct NoteWindow: View {
   }
   func applicationDidResignActive(_ notification: Notification) {
     // Switching to another app saves at once instead of waiting for the idle delay.
+    if book.dirty { book.persistCurrentDraft() }
     book.autosave()
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

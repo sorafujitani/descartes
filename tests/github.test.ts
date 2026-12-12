@@ -153,7 +153,7 @@ test("a cold list reads the whole notebook through a few batched GraphQL request
   const first = await f.store.list(0);
   assert.equal(first.items.length, 130);
   assert.equal(first.next, null);
-  assert.equal(first.items[129].title, "Note 129");
+  assert.equal(first.items[129]?.title, "Note 129");
   assert.equal(f.calls.tree, 1);
   assert.equal(f.calls.graphql, 2); // 100 + 30 aliased lookups.
   assert.equal(f.calls.lookups, 130);
@@ -327,7 +327,7 @@ test("GraphQL errors fail the request with a generic 502 and never leak upstream
     assert.equal(response.status, 502);
     assert.doesNotMatch(await response.text(), /upstream-secret/);
     assert.equal(f.calls.blob, 0); // No REST storm after a failed batch.
-    assert.equal((await f.store.list(0)).items[2].title, "Note 2");
+    assert.equal((await f.store.list(0)).items[2]?.title, "Note 2");
   }
 });
 
@@ -371,9 +371,9 @@ test("warm tree revalidation observes external changes by SHA", async () => {
   const f = fixture(1);
   await f.store.list(0);
   f.externalEdit(idOf(0), "# 外部編集\nchanged");
-  assert.equal((await f.store.list(0)).items[0].title, "Note 0"); // Bounded 15s external-edit staleness.
+  assert.equal((await f.store.list(0)).items[0]?.title, "Note 0"); // Bounded 15s external-edit staleness.
   f.advance();
-  assert.equal((await f.store.list(0)).items[0].title, "外部編集");
+  assert.equal((await f.store.list(0)).items[0]?.title, "外部編集");
 });
 
 test("simultaneous pages read each SHA once with bounded concurrency", async () => {
@@ -401,10 +401,10 @@ test("a tree request started before a save cannot repopulate the invalidated sna
   });
   const stale = store.list(0);
   await store.save(idOf(1), "# New");
-  assert.equal((await store.list(0)).items[0].title, "New");
+  assert.equal((await store.list(0)).items[0]?.title, "New");
   finishOld(Response.json({ tree: [{ path: `${idOf(1)}.md`, sha: shaOf(1), type: "blob" }] }));
   await stale;
-  assert.equal((await store.list(0)).items[0].title, "New");
+  assert.equal((await store.list(0)).items[0]?.title, "New");
   assert.equal(trees, 2);
 });
 
@@ -425,7 +425,7 @@ test("cold indexed search stays within a per-request subrequest budget with many
     const f = fixture(
       1200,
       (i) => ({
-        graphql: i % 4 === 1 ? "binary" : undefined,
+        ...(i % 4 === 1 ? { graphql: "binary" as const } : {}),
         markdown: `# Note ${i}\nterm-${i} performance`,
       }),
       storage,
@@ -584,9 +584,9 @@ test("an evicted adapter revalidates the stored tree snapshot with a conditional
   // A changed tree is listed in full and replaces the stored snapshot.
   f.externalEdit(idOf(1), "# Changed");
   f.advance();
-  assert.equal((await evicted.list(0)).items[1].title, "Changed");
+  assert.equal((await evicted.list(0)).items[1]?.title, "Changed");
   assert.deepEqual([f.calls.tree, f.calls.conditional], [3, 1]);
-  assert.equal((await f.fresh(storage).list(0)).items[1].title, "Changed");
+  assert.equal((await f.fresh(storage).list(0)).items[1]?.title, "Changed");
   assert.deepEqual([f.calls.tree, f.calls.conditional], [4, 2]);
   // Titles came from the stored index: only the changed note was read.
   assert.equal(f.calls.lookups, 4);
@@ -628,10 +628,10 @@ test("a tree read started before a save never stores its snapshot", async () => 
   await oldRequested;
   await store.save(idOf(1), "# New");
   // After the write, the stored snapshot is not used even as a revalidation base.
-  assert.equal((await store.list(0)).items[0].title, "New");
+  assert.equal((await store.list(0)).items[0]?.title, "New");
   finishOld(listing(shaOf(1)));
-  assert.equal((await stale).items[0].title, "Old");
-  assert.equal((await store.list(0)).items[0].title, "New");
+  assert.equal((await stale).items[0]?.title, "Old");
+  assert.equal((await store.list(0)).items[0]?.title, "New");
   assert.deepEqual(conditions, [null, `"${shaOf(1)}"`, null]);
   // The next lifetime starts from the post-write snapshot, not the stale listing.
   await github(env, send, Date.now, storage).list(0);
@@ -663,4 +663,115 @@ test("an asset upload keeps the tree snapshot", async () => {
   await store.attach(`${idOf(5)}.png`, new Uint8Array([1]));
   await store.list(0);
   assert.equal(f.calls.tree, 1);
+});
+
+test("GitHub adapter stores pins in docs/pins.json, caches by blob SHA, and ranks pinned search hits first", async () => {
+  const storage = new SqliteStorage();
+  try {
+    let clock = 0;
+    let pinRevision = 100;
+    const alphaId = idOf(1);
+    const zetaId = idOf(2);
+    const docs = new Map<string, { sha: string; markdown: string }>([
+      [alphaId, { sha: shaOf(1), markdown: "# Alpha needle\nbody" }],
+      [zetaId, { sha: shaOf(2), markdown: "# Zeta\nneedle in body" }],
+    ]);
+    let pinsFile: { sha: string; content: string } | undefined;
+    const calls = { pinBlobs: 0, pinWrites: 0 };
+    const send: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/notebook")) return Response.json({ private: true });
+      if (url.pathname.includes("/git/trees/")) {
+        const tree = [...docs].map(([id, doc]) => ({
+          path: `${id}.md`,
+          type: "blob",
+          sha: doc.sha,
+        }));
+        if (pinsFile) tree.push({ path: "pins.json", type: "blob", sha: pinsFile.sha });
+        return Response.json({ tree });
+      }
+      if (url.pathname === "/graphql") {
+        return answerGraphql(
+          init,
+          (sha) => [...docs.values()].find((doc) => doc.sha === sha)?.markdown ?? null,
+        );
+      }
+      if (url.pathname.includes("/git/blobs/")) {
+        const sha = url.pathname.split("/").at(-1)!;
+        if (pinsFile?.sha === sha) {
+          calls.pinBlobs++;
+          return Response.json({
+            encoding: "base64",
+            content: Buffer.from(pinsFile.content).toString("base64"),
+          });
+        }
+        const doc = [...docs.values()].find((d) => d.sha === sha)!;
+        return Response.json({
+          encoding: "base64",
+          content: Buffer.from(doc.markdown).toString("base64"),
+        });
+      }
+      if (url.pathname.endsWith("/contents/docs/pins.json")) {
+        if (init?.method === "PUT") {
+          calls.pinWrites++;
+          const body = JSON.parse(String(init.body));
+          assert.equal(body.sha, pinsFile?.sha);
+          pinsFile = {
+            sha: shaOf(++pinRevision),
+            content: Buffer.from(body.content, "base64").toString(),
+          };
+          return Response.json({ content: { sha: pinsFile.sha } });
+        }
+        if (!pinsFile) return new Response(null, { status: 404 });
+        return Response.json({
+          sha: pinsFile.sha,
+          encoding: "base64",
+          content: Buffer.from(pinsFile.content).toString("base64"),
+        });
+      }
+      if (url.pathname.includes("/contents/docs/") && init?.method === "DELETE") {
+        const id = url.pathname.split("/").at(-1)!.slice(0, -3);
+        docs.delete(id);
+        return Response.json({ content: null });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const store = github(env, send, () => clock, storage);
+    assert.deepEqual((await store.list(0)).items, [
+      { id: alphaId, title: "Alpha needle" },
+      { id: zetaId, title: "Zeta" },
+    ]);
+    await store.pin(zetaId, true);
+    assert.equal(calls.pinWrites, 1);
+    assert.deepEqual(JSON.parse(pinsFile!.content), [zetaId]);
+    // Write seeded the pin cache, so list/get/search need zero extra pin blob reads.
+    assert.deepEqual((await store.list(0)).items, [
+      { id: alphaId, title: "Alpha needle" },
+      { id: zetaId, title: "Zeta", pinned: true },
+    ]);
+    assert.equal((await store.get(zetaId)).pinned, true);
+    assert.deepEqual(
+      (await store.search("needle")).items.map((item) => [item.id, Boolean(item.pinned)]),
+      [
+        [zetaId, true],
+        [alphaId, false],
+      ],
+    );
+    assert.equal(calls.pinBlobs, 0);
+    // A fresh adapter reads docs/pins.json once by blob SHA and reuses the cached set.
+    const cold = github(env, send, () => clock, storage);
+    assert.equal((await cold.search("needle")).items[0]?.id, zetaId);
+    assert.equal((await cold.list(0)).items[1]?.pinned, true);
+    assert.equal(calls.pinBlobs, 1);
+    // External pin edits appear after TREE_TTL.
+    pinsFile = { sha: shaOf(++pinRevision), content: JSON.stringify([alphaId]) };
+    clock += 15_001;
+    assert.equal((await cold.search("needle")).items[0]?.id, alphaId);
+    assert.equal(calls.pinBlobs, 2);
+    // Deleting a pinned note also removes it from docs/pins.json.
+    await cold.remove(alphaId, shaOf(1));
+    assert.deepEqual(JSON.parse(pinsFile.content), []);
+  } finally {
+    storage.close();
+  }
 });

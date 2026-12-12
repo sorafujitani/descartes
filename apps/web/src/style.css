@@ -89,6 +89,9 @@ input[type="search"] {
   padding: 0;
   font-weight: 600;
 }
+.topbar .icon.pinned {
+  color: var(--color-accent);
+}
 
 /* The note fills the page, centred at a readable width. */
 .page {
@@ -125,10 +128,12 @@ input[type="search"] {
   left: 0;
   right: 0;
   top: 100%;
+  pointer-events: none;
   height: 40vh;
   background: var(--color-code-bg);
 }
 .edit-toolbar[data-moving] {
+  pointer-events: none;
   opacity: 0;
   transition: none;
 }
@@ -281,6 +286,15 @@ dialog kbd,
 .palette-list button.active {
   background: color-mix(in srgb, var(--color-accent) 16%, transparent);
   border-color: transparent;
+}
+.palette-row-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.palette-pin {
+  flex: none;
+  color: var(--color-accent);
 }
 .palette-list button[aria-current] .palette-title::after {
   content: " ・開いています";

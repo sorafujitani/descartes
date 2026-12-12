@@ -2,10 +2,11 @@ import { Hono, type Context } from "hono";
 import { defineHandler, type DefineHandler } from "hono/handler";
 import { titleOf, uuid } from "@descartes/shared";
 import type { ApiEnv } from "./api-middleware.ts";
-import { body, privateHeaders } from "./http.ts";
+import { body, jsonBody, privateHeaders } from "./http.ts";
 import { fail } from "./repository.ts";
 
 const validId = new RegExp("^" + uuid + "$");
+const validSha = /^[a-f0-9]{40}$/;
 const defineDocumentHandler: DefineHandler<ApiEnv, string> = defineHandler;
 const documentPath = "/docs/:id";
 export const documents = new Hono<ApiEnv>();
@@ -44,7 +45,7 @@ async function save(c: Context<ApiEnv>, id?: string) {
 
     let sha: string | undefined;
     if (id) {
-      if (!("sha" in data) || typeof data.sha !== "string" || !/^[a-f0-9]{40}$/.test(data.sha))
+      if (!("sha" in data) || typeof data.sha !== "string" || !validSha.test(data.sha))
         fail(400, "Missing version.");
       sha = data.sha;
     }
@@ -97,3 +98,32 @@ documents.get(
 );
 documents.post("/docs", (c) => save(c));
 documents.put(documentPath, (c) => save(c, c.req.param("id")));
+
+const pinPath = "/docs/:id/pin";
+documents.put(
+  pinPath,
+  defineDocumentHandler(async (c: Context<ApiEnv, typeof pinPath>) => {
+    const id = documentId(c.req.param("id"));
+    const data = await jsonBody(c.req.raw, 256);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      !("pinned" in data) ||
+      typeof data.pinned !== "boolean"
+    )
+      fail(400, "Invalid pin state.");
+    return c.get("metrics").measure("pin", () => c.get("store").pin(id, data.pinned));
+  }),
+);
+documents.delete(
+  documentPath,
+  defineDocumentHandler(async (c: Context<ApiEnv, typeof documentPath>) => {
+    const id = documentId(c.req.param("id"));
+    const data = await jsonBody(c.req.raw, 256);
+    if (!data || typeof data !== "object" || !("sha" in data) || typeof data.sha !== "string")
+      fail(400, "Missing version.");
+    if (!validSha.test(data.sha)) fail(400, "Missing version.");
+    await c.get("metrics").measure("delete", () => c.get("store").remove(id, data.sha));
+    return c.json({ deleted: true });
+  }),
+);

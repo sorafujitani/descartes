@@ -17,8 +17,9 @@ export default defineConfig(({ mode }) => ({
       logs: { invocationLogs: false },
     },
     // The demo entrypoint exports no Notebook class and keeps its store in memory.
-    exports:
-      mode === "demo" ? undefined : { Notebook: exports.durableObject({ storage: "sqlite" }) },
+    ...(mode === "demo"
+      ? {}
+      : { exports: { Notebook: exports.durableObject({ storage: "sqlite" }) } }),
     assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/api/*"] },
     env:
       mode === "demo"

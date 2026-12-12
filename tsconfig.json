@@ -7,6 +7,12 @@
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/descartes.tsbuildinfo",
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true

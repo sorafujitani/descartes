@@ -164,8 +164,9 @@ function taskDecorations(view: EditorView): DecorationSet {
           const marks: [number, number][] = [];
           for (let child = node.node.firstChild; child; child = child.nextSibling)
             if (inlineMarks.has(child.name)) marks.push([child.from, child.to]);
-          if (node.name === "InlineCode" && marks.length === 2 && marks[0][1] < marks[1][0])
-            ranges.push(inlineCode.range(marks[0][1], marks[1][0]));
+          const [open, close] = marks;
+          if (node.name === "InlineCode" && open && close && open[1] < close[0])
+            ranges.push(inlineCode.range(open[1], close[0]));
           if (!editing(node.from, node.to))
             for (const [from, to] of marks) if (to > from) ranges.push(hiddenMark.range(from, to));
         } else if (node.name === "Link") {
@@ -254,7 +255,7 @@ function taskDecorations(view: EditorView): DecorationSet {
           const line = view.state.doc.lineAt(node.from);
           const prefix = view.state.doc.sliceString(line.from, node.from);
           const list = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+$/.exec(prefix);
-          const from = list ? line.from + list[1].length : node.from;
+          const from = list ? line.from + (list[1]?.length ?? 0) : node.from;
           const checked = view.state.doc.sliceString(node.from + 1, node.from + 2) !== " ";
           // The checkbox covers its following space too (see the bullet above).
           const to =
@@ -277,7 +278,7 @@ function taskDecorations(view: EditorView): DecorationSet {
             ranges.push(
               Decoration.replace({
                 atomic: true,
-                widget: new RepositoryImage(name, image[1]),
+                widget: new RepositoryImage(name, image[1] ?? ""),
               }).range(node.from, node.to),
             );
         } else if (node.name === "FencedCode") {
@@ -323,7 +324,7 @@ function taskDecorations(view: EditorView): DecorationSet {
 const liveMarkdown = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
-    private atomic?: DecorationSet;
+    private atomic: DecorationSet | undefined;
     atomicRanges() {
       return (this.atomic ??= this.decorations.update({
         filter: (_from, _to, value) => Boolean(value.spec.atomic),

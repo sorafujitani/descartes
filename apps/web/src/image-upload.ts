@@ -40,7 +40,9 @@ export function isAnimated(bytes: Uint8Array) {
     }
     return false;
   }
-  return tag(0) === "RIFF" && tag(8) === "WEBP" && tag(12) === "VP8X" && (bytes[20] & 2) !== 0;
+  return (
+    tag(0) === "RIFF" && tag(8) === "WEBP" && tag(12) === "VP8X" && ((bytes[20] ?? 0) & 2) !== 0
+  );
 }
 
 /** The size an image is drawn at: its longest edge at most `edge`, never enlarged. */

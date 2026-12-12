@@ -44,6 +44,8 @@ function keyboard(keys: string, mod: string) {
     // ⌘← / ⌘→ on the Mac (Home / End elsewhere), as in the Mac app.
     home: mod === "Meta" ? "{Meta>}{ArrowLeft}{/Meta}" : "{Home}",
     end: mod === "Meta" ? "{Meta>}{ArrowRight}{/Meta}" : "{End}",
+    "shift-home":
+      mod === "Meta" ? "{Shift>}{Meta>}{ArrowLeft}{/Meta}{/Shift}" : "{Shift>}{Home}{/Shift}",
     "cmd-return": `{${mod}>}{Enter}{/${mod}}`,
     "cmd-b": `{${mod}>}b{/${mod}}`,
     "cmd-i": `{${mod}>}i{/${mod}}`,
@@ -94,7 +96,7 @@ export const SharedScenarios: StoryObj<typeof meta> = {
         if (paste) {
           // A real paste event, as the browser sends for ⌘V; the editor reads clipboardData.
           const data = new DataTransfer();
-          data.setData("text/plain", paste[1]);
+          data.setData("text/plain", paste[1] ?? "");
           view.contentDOM.dispatchEvent(
             new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
           );
@@ -112,6 +114,38 @@ export const SharedScenarios: StoryObj<typeof meta> = {
       }
     }
     await expect(failures).toEqual([]);
+  },
+};
+
+export const EmptyListKeepsBodySize: StoryObj<typeof meta> = {
+  play: async ({ canvasElement, userEvent }) => {
+    const dom = await waitFor(() => {
+      const editor = canvasElement.querySelector<HTMLElement>(".cm-editor");
+      if (!editor) throw new Error("editor not mounted");
+      return editor;
+    });
+    const view = EditorView.findFromDOM(dom)!;
+    const doc = "# T\n\n事前タスク";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: doc } });
+    view.focus();
+    view.dispatch({ selection: { anchor: doc.length } });
+    const line = (number: number) => dom.querySelectorAll(".cm-line").item(number);
+    const textSize = (element: Element) =>
+      parseFloat(getComputedStyle(element.firstElementChild ?? element).fontSize);
+    const bodySize = textSize(line(2));
+    await userEvent.keyboard("{Enter}-");
+    await expect(textSize(line(2))).toBe(bodySize);
+    await expect(textSize(line(3))).toBe(bodySize);
+    await userEvent.keyboard(" ");
+    await expect(textSize(line(2))).toBe(bodySize);
+    await expect(line(3).querySelector(".cm-bullet")).not.toBeNull();
+    await userEvent.keyboard("item");
+    await expect(view.state.doc.toString()).toBe(doc + "\n- item");
+    await expect(textSize(line(2))).toBe(bodySize);
+
+    const heading = doc + "\n---";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: heading } });
+    await expect(textSize(line(2))).toBeGreaterThan(bodySize);
   },
 };
 
@@ -291,7 +325,7 @@ export const LivePreviewLayout: StoryObj<typeof meta> = {
       ["二", "三"],
       ["四", "五"],
       ["六", "七"],
-    ])
+    ] as const)
       await expect(textX(child) - textX(parent)).toBeGreaterThan(20);
     // On an empty todo or bullet the caret stands where the text starts, not against the mark.
     const empty = "# T\n- [ ] 文\n- [ ] \n- 文\n- ";
@@ -300,7 +334,7 @@ export const LivePreviewLayout: StoryObj<typeof meta> = {
     for (const [filled, blank] of [
       [2, 3],
       [4, 5],
-    ]) {
+    ] as const) {
       const text = view.coordsAtPos(view.state.doc.line(filled).to - 1, 1)!.left;
       const caret = view.coordsAtPos(view.state.doc.line(blank).to, -1)!.left;
       await expect(Math.abs(caret - text)).toBeLessThan(1.5);

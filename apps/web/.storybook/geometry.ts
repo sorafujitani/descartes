@@ -45,7 +45,7 @@ export function expectReadableEditor(canvasElement: HTMLElement) {
     );
     if (index > 0) {
       expect(
-        box.top - lines[index - 1].getBoundingClientRect().bottom,
+        box.top - lines[index - 1]!.getBoundingClientRect().bottom,
         "no viewport-sized gap between lines",
       ).toBeLessThan(64);
     }

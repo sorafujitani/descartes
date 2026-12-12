@@ -11,6 +11,7 @@
     "check": "tsc --noEmit && vp check",
     "fmt": "vp fmt --write .",
     "test": "vp test run",
+    "bench:editor": "pnpm --filter @descartes/web build:editor && DESCARTES_BENCHMARK=1 swift test --package-path apps/macos --filter EditorPerformanceTests",
     "bench:search": "DESCARTES_BENCHMARK=1 vp test run tests/github-index.test.ts",
     "verify:deploy": "node scripts/verify-deployment.mjs",
     "storybook": "pnpm --filter @descartes/web storybook",

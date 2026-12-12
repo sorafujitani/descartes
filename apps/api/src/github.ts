@@ -1,8 +1,8 @@
-import { titleOf, searchTerms, type Document } from "@descartes/shared";
+import { titleOf, searchTerms, uuid, type Document } from "@descartes/shared";
 import { semaphore } from "./concurrency.ts";
 import { base64, decode, githubHttp, graphqlBlobs } from "./github-http.ts";
 import { Lru } from "./lru.ts";
-import { fail, type Repository } from "./repository.ts";
+import { fail, HttpError, type Repository } from "./repository.ts";
 import { SearchIndex, treeVersion, type IndexBlob, type IndexStorage } from "./search-index.ts";
 import { SingleFlight } from "./single-flight.ts";
 import { documentTree, type Entry } from "./tree.ts";
@@ -111,6 +111,11 @@ export function github(
   const titles = new Lru<string, string>(4096);
   // UTF-16 code units approximate the isolate memory held by each string.
   const contents = new Lru<string, string>(1024, CONTENT_BUDGET, (markdown) => markdown.length * 2);
+  const validDocId = new RegExp("^" + uuid + "$");
+  const emptyPins: ReadonlySet<string> = new Set();
+  const pinnedCache = new Lru<string, ReadonlySet<string>>(64);
+  const pinsLoading = new SingleFlight<string, ReadonlySet<string>>();
+  let lastPins: ReadonlySet<string> = emptyPins;
   // `undefined`: GraphQL returned no usable text, so the REST blob endpoint must be used.
   const loading = new SingleFlight<string, string | undefined>();
   const restLoading = new SingleFlight<string, string>();
@@ -155,6 +160,74 @@ export function github(
     contents.touch(sha);
     return markdown;
   }
+  function parsePins(raw: string, writing = false): Set<string> {
+    try {
+      const parsed = JSON.parse(raw);
+      if (
+        !Array.isArray(parsed) ||
+        (writing && !parsed.every((id) => typeof id === "string" && validDocId.test(id)))
+      )
+        throw new Error("Invalid pins");
+      return new Set(
+        parsed.filter((item): item is string => typeof item === "string" && validDocId.test(item)),
+      );
+    } catch {
+      if (writing) fail(502, "Invalid pins file.");
+      return new Set();
+    }
+  }
+  async function readPins(sha?: string, budget?: Budget): Promise<ReadonlySet<string>> {
+    if (!sha) {
+      lastPins = emptyPins;
+      return emptyPins;
+    }
+    const hit = pinnedCache.get(sha);
+    if (hit) {
+      lastPins = hit;
+      return hit;
+    }
+    const loaded = await pinsLoading.run(sha, undefined, async () => {
+      if (budget) budget.left = Math.max(0, budget.left - 1);
+      const data = await blobSlot(async () => (await call("/git/blobs/" + sha)).json());
+      if (data.encoding && data.encoding !== "base64") fail(502, "Invalid GitHub blob encoding.");
+      const set = parsePins(decode(data.content));
+      pinnedCache.set(sha, set);
+      return set;
+    });
+    lastPins = loaded;
+    return loaded;
+  }
+  async function updatePins(mutate: (current: Set<string>) => boolean) {
+    let fileSha: string | undefined;
+    let current = new Set<string>();
+    try {
+      const data = await (await call("/contents/docs/pins.json?ref=" + ref)).json();
+      if (data.encoding !== "base64" || typeof data.content !== "string" || !data.sha)
+        fail(502, "Invalid pins file.");
+      current = parsePins(decode(data.content), true);
+      fileSha = data.sha;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 404) throw error;
+    }
+    if (!mutate(current)) {
+      if (fileSha) pinnedCache.set(fileSha, current);
+      lastPins = current;
+      return;
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify([...current].sort()));
+    const r = await call("/contents/docs/pins.json", {
+      method: "PUT",
+      body: JSON.stringify({
+        message: "Update docs/pins.json",
+        branch: env.GITHUB_BRANCH || "main",
+        content: base64(bytes),
+        sha: fileSha,
+      }),
+    });
+    const nextSha = (await r.json()).content.sha as string;
+    pinnedCache.set(nextSha, current);
+    lastPins = current;
+  }
   function restBlob(sha: string) {
     return restLoading.run(sha, undefined, async () => {
       const data = await blobSlot(async () => (await call("/git/blobs/" + sha)).json());
@@ -184,7 +257,9 @@ export function github(
       pageBytes = 0,
       end = start;
     for (; end < entries.length; end++) {
-      const { sha, size = 0 } = entries[end];
+      const entry = entries[end];
+      if (entry === undefined) break;
+      const { sha, size = 0 } = entry;
       if (seen.has(sha) || !needs(sha)) continue;
       if (planned.length >= maxDocs || (planned.length && pageBytes + size > PAGE_BYTES)) break;
       const markdown = contents.get(sha);
@@ -192,13 +267,12 @@ export function github(
         markdown === undefined ? (loading.peek(sha) ?? restLoading.peek(sha)) : undefined;
       const rest =
         !running && markdown === undefined && (restOnly.has(sha) || size > GRAPHQL_BLOB_BYTES);
+      const lastBatch = batches.at(-1);
       const batch =
         !running &&
         markdown === undefined &&
         !rest &&
-        (!batches.length ||
-          batches.at(-1)!.length === GRAPHQL_BATCH ||
-          batchBytes + size > GRAPHQL_BYTES);
+        (!lastBatch || lastBatch.length === GRAPHQL_BATCH || batchBytes + size > GRAPHQL_BYTES);
       const cost = spent + Number(rest) + Number(batch);
       if (cost + FALLBACK_RESERVE > budget.left) break;
       seen.add(sha);
@@ -213,7 +287,9 @@ export function github(
           batches.push([]);
           batchBytes = 0;
         }
-        batches.at(-1)!.push(sha);
+        const currentBatch = batches.at(-1);
+        if (currentBatch === undefined) fail(503, "Search is temporarily unavailable.");
+        currentBatch.push(sha);
         batchBytes += size;
       }
       planned.push(item);
@@ -229,7 +305,10 @@ export function github(
               const text = texts[i];
               if (text === undefined) {
                 restOnly.add(sha);
-                if (restOnly.size > 4096) restOnly.delete(restOnly.values().next().value!);
+                if (restOnly.size > 4096) {
+                  const oldest = restOnly.values().next();
+                  if (!oldest.done) restOnly.delete(oldest.value);
+                }
               } else remember(sha, text);
               return text;
             }),
@@ -237,7 +316,12 @@ export function github(
           .catch(() => {});
       });
     }
-    for (const item of planned) item.body ??= loading.peek(item.sha);
+    for (const item of planned) {
+      if (item.body === undefined) {
+        const pending = loading.peek(item.sha);
+        if (pending !== undefined) item.body = pending;
+      }
+    }
     budget.left -= spent;
     const texts = await Promise.all(planned.map((item) => item.body));
     // Now that GraphQL's fallbacks are known, accept the longest prefix whose REST reads fit.
@@ -258,8 +342,20 @@ export function github(
     // Only reachable when an earlier read in the same request already spent the budget.
     if (end === start) fail(503, "Search is temporarily unavailable.");
     budget.left -= cost;
-    const restored = await Promise.all(fallbacks.map((k) => restBlob(accepted[k].sha)));
-    fallbacks.forEach((k, i) => (accepted[k] = { sha: accepted[k].sha, markdown: restored[i] }));
+    const restored = await Promise.all(
+      fallbacks.map((k) => {
+        const item = accepted[k];
+        if (item === undefined) fail(503, "Search is temporarily unavailable.");
+        return restBlob(item.sha);
+      }),
+    );
+    fallbacks.forEach((k, i) => {
+      const item = accepted[k];
+      const markdown = restored[i];
+      if (item === undefined || markdown === undefined)
+        fail(503, "Search is temporarily unavailable.");
+      accepted[k] = { sha: item.sha, markdown };
+    });
     return { end, bodies: accepted };
   }
   /** One body via the cache, an in-flight GraphQL batch or the REST blob endpoint. */
@@ -268,9 +364,21 @@ export function github(
     if (markdown !== undefined) return markdown;
     return (await loading.peek(sha)) ?? restBlob(sha);
   }
+  /** Contents API writes to the same branch must be serialized, even for different files. */
+  function enqueueWrite<T>(operation: () => Promise<T>, invalidate = true): Promise<T> {
+    const result = writes.then(async () => {
+      try {
+        return await operation();
+      } finally {
+        if (invalidate) tree.invalidate();
+      }
+    });
+    writes = result.catch(() => {});
+    return result;
+  }
   /**
-   * Contents API writes to the same branch must be serialized, even for different files.
-   * `committed` runs synchronously with the new blob SHA before any other request can observe it.
+   * Saves a document and applies its new SHA before another request can observe it. A failed
+   * document write invalidates the tree because the remote outcome is unknown.
    */
   function write(
     path: string,
@@ -278,29 +386,24 @@ export function github(
     sha?: string,
     committed?: (version: string) => void,
   ): Promise<string> {
-    const result = writes.then(async () => {
-      let version: string;
-      try {
-        const r = await call("/contents/" + path, {
-          method: "PUT",
-          body: JSON.stringify({
-            message: "Save " + path,
-            branch: env.GITHUB_BRANCH || "main",
-            content: base64(bytes),
-            sha,
-          }),
-        });
-        version = (await r.json()).content.sha as string;
-      } catch (error) {
-        // A conflict means the snapshot is stale; an unknown outcome is listed again too.
-        if (committed) tree.invalidate();
-        throw error;
-      }
+    const result = enqueueWrite(async () => {
+      const r = await call("/contents/" + path, {
+        method: "PUT",
+        body: JSON.stringify({
+          message: "Save " + path,
+          branch: env.GITHUB_BRANCH || "main",
+          content: base64(bytes),
+          sha,
+        }),
+      });
+      const version = (await r.json()).content.sha as string;
       committed?.(version);
       return version;
+    }, false);
+    return result.catch((error) => {
+      if (committed) tree.invalidate();
+      throw error;
     });
-    writes = result.catch(() => {});
-    return result;
   }
   async function privateOnly({ fresh = false } = {}) {
     // A short success-only window removes a GitHub round trip from most reads; writes never use it.
@@ -329,7 +432,7 @@ export function github(
       if (!indexUsable()) return report;
       await privateOnly();
       const prunedBefore = prunedAt;
-      const entries = await tree.read();
+      const { entries } = await tree.read();
       report.documents = entries.length;
       const version = await versionOf(entries);
       const mark = indexed((database) => database.mark());
@@ -362,7 +465,9 @@ export function github(
       return report;
     },
     async list(cursor) {
-      const docs = await tree.read();
+      const { entries: docs, pinsSha } = await tree.read();
+      const budget = { left: PAGE_BUDGET };
+      const pins = await readPins(pinsSha, budget);
       const known = new Map<string, string>();
       const unknown: string[] = [];
       for (const { sha } of docs.slice(cursor)) {
@@ -375,14 +480,14 @@ export function github(
         known.set(sha, title);
       }
       // Known titles cost no GitHub request or indexing, so only unknown ones bound a page.
-      const { end, bodies } = await readPage(docs, cursor, (sha) => !known.has(sha), {
-        left: PAGE_BUDGET,
-      });
+      const { end, bodies } = await readPage(docs, cursor, (sha) => !known.has(sha), budget);
       for (const { sha, markdown } of bodies) known.set(sha, titleOf(markdown).slice(0, 512));
       if (bodies.length) indexed((database) => database.put(bodies));
-      const items = docs
-        .slice(cursor, end)
-        .map((f) => ({ id: f.id, title: known.get(f.sha) || f.id }));
+      const items = docs.slice(cursor, end).map((f) => ({
+        id: f.id,
+        title: known.get(f.sha) || f.id,
+        ...(pins.has(f.id) ? { pinned: true } : {}),
+      }));
       return { items, next: end < docs.length ? end : null };
     },
     async search(query, cursor = 0) {
@@ -392,27 +497,29 @@ export function github(
       // useful fallback, so an unusable index is reported rather than hidden.
       const unavailable: () => never = () => fail(503, "検索インデックスを利用できません。");
       if (!indexUsable()) unavailable();
-      const entries = await tree.read();
+      const { entries, pinsSha } = await tree.read();
+      const budget = { left: PAGE_BUDGET };
+      const pins = await readPins(pinsSha, budget);
       const missing = indexed((database) => database.missing(entries)) ?? unavailable();
       const complete = () =>
-        indexed((database) => database.search(entries, terms)) ?? unavailable();
+        indexed((database) => database.search(entries, terms, [...pins])) ?? unavailable();
       if (!missing.size) return { items: complete(), next: null };
       // A cold index is hydrated one page per request to stay within the subrequest budget;
       // until the last page, results cover only that page's documents.
-      const { end, bodies } = await readPage(entries, cursor, (sha) => missing.has(sha), {
-        left: PAGE_BUDGET,
-      });
+      const { end, bodies } = await readPage(entries, cursor, (sha) => missing.has(sha), budget);
       if (bodies.length && indexed((database) => database.put(bodies)) === undefined) unavailable();
       const last = end >= entries.length;
       if (last && !indexed((database) => database.missing(entries))?.size)
         return { items: complete(), next: null };
       const page = entries.slice(cursor, end);
-      const items = indexed((database) => database.search(page, terms)) ?? unavailable();
+      const items = indexed((database) => database.search(page, terms, [...pins])) ?? unavailable();
       return { items, next: last ? null : end };
     },
     async get(id): Promise<Document> {
       // The tree SHA may be up to TREE_TTL old; saves stay safe because GitHub rejects stale SHAs.
-      const entry = (await tree.read()).find((e) => e.id === id);
+      const { entries, pinsSha } = await tree.read();
+      const entry = entries.find((e) => e.id === id);
+      const pins = await readPins(pinsSha);
       if (entry) {
         const { sha } = entry;
         const stored = cached(sha) ?? indexed((database) => database.markdown(sha));
@@ -423,7 +530,13 @@ export function github(
           // `null`: indexed by title only, as the body is over INDEX_DOC_BYTES.
           if (stored === undefined) indexed((database) => database.put([{ sha, markdown }]));
         }
-        return { id, markdown, title: titleOf(markdown) || id, sha };
+        return {
+          id,
+          markdown,
+          title: titleOf(markdown) || id,
+          sha,
+          ...(pins.has(id) ? { pinned: true } : {}),
+        };
       }
       // Not in the snapshot yet (e.g. created externally within the TTL): ask GitHub directly.
       const data = await (await call("/contents/docs/" + id + ".md?ref=" + ref)).json();
@@ -431,7 +544,13 @@ export function github(
       const markdown = decode(data.content);
       remember(data.sha, markdown);
       indexed((database) => database.put([{ sha: data.sha, markdown }]));
-      return { id, markdown, title: titleOf(markdown) || id, sha: data.sha };
+      return {
+        id,
+        markdown,
+        title: titleOf(markdown) || id,
+        sha: data.sha,
+        ...(pins.has(id) ? { pinned: true } : {}),
+      };
     },
     async save(id, markdown, sha): Promise<Document> {
       const bytes = new TextEncoder().encode(markdown);
@@ -442,7 +561,50 @@ export function github(
         indexed((database) => database.put([{ sha: version, markdown }]));
         tree.apply(id, { id, sha: version, size: bytes.length });
       });
-      return { id, markdown, title: titleOf(markdown), sha: version };
+      return {
+        id,
+        markdown,
+        title: titleOf(markdown),
+        sha: version,
+        ...(lastPins.has(id) ? { pinned: true } : {}),
+      };
+    },
+    async remove(id, sha) {
+      const path = "docs/" + id + ".md";
+      await enqueueWrite(async () => {
+        const r = await call("/contents/" + path, {
+          method: "DELETE",
+          body: JSON.stringify({
+            message: "Delete " + path,
+            branch: env.GITHUB_BRANCH || "main",
+            sha,
+          }),
+        });
+        await r.body?.cancel().catch(() => {});
+        if (lastPins.has(id)) {
+          try {
+            await updatePins((current) => current.delete(id));
+          } catch {
+            /* The document is already deleted; stale pin IDs are ignored on read. */
+          }
+        }
+      });
+    },
+    async pin(id, pinned) {
+      const { entries } = await tree.read();
+      if (!entries.some((entry) => entry.id === id)) {
+        const r = await call("/contents/docs/" + id + ".md?ref=" + ref);
+        await r.body?.cancel().catch(() => {});
+      }
+      await enqueueWrite(async () => {
+        await updatePins((current) => {
+          const had = current.has(id);
+          if (pinned) current.add(id);
+          else current.delete(id);
+          return had !== pinned;
+        });
+      });
+      return { id, pinned };
     },
     async asset(name) {
       return call("/contents/assets/" + name + "?ref=" + ref, undefined, true);

@@ -58,7 +58,7 @@ function documentFrom(next: () => number) {
   return Array.from({ length: count }, () => lines[Math.floor(next() * lines.length)]).join("\n");
 }
 type Result = { text: string; start: number; end: number } | undefined;
-function valid(name: string, source: string, result: Result) {
+function valid(name: string, _source: string, result: Result) {
   if (!result) return;
   assert.ok(result.start >= 0 && result.start <= result.text.length, `${name} start`);
   assert.ok(result.end >= result.start && result.end <= result.text.length, `${name} end`);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { NotePalette, forgetNote, recentNotes, rememberNote } from "./NotePalette";
 import { NoteView, type NoteViewHandle } from "./NoteView";
 import { EditToolbar } from "./EditToolbar";
@@ -6,6 +6,15 @@ import { useAutosave, blank } from "./useAutosave";
 import { useDocuments } from "./useDocuments";
 import { usePrefetch } from "./usePrefetch";
 import { useShortcuts } from "./useShortcuts";
+import {
+  clearDraft,
+  draftKeyForNote,
+  draftsForNote,
+  newDraftKey,
+  newDrafts,
+  saveDraft,
+  type LocalDraft,
+} from "./draftCache";
 import { cacheNote, cachedNote, uncacheNote } from "./noteCache";
 import { imageLimits, prepareImage } from "./image-upload";
 import {
@@ -59,9 +68,22 @@ export function App({
     requestedId !== undefined ? requestedId : (defaultId ?? recentNotes()[0] ?? null),
   );
   const [cached] = useState(() => (initialId ? cachedNote(initialId) : undefined));
-  const { docs, loading: listing, error: listError, revision, upsert } = useDocuments(api);
+  const {
+    docs,
+    loading: listing,
+    error: listError,
+    revision,
+    upsert,
+    setPinned,
+    remove,
+  } = useDocuments(api);
   const [current, setCurrent] = useState<Document | undefined>(cached),
     [text, setText] = useState(cached?.markdown ?? blank);
+  const [draftKey, setDraftKey] = useState(() =>
+    initialId ? draftKeyForNote(initialId) : newDraftKey(),
+  );
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
   const [busy, setBusy] = useState(Boolean(initialId && !cached)),
     [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
@@ -87,9 +109,14 @@ export function App({
   });
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
+  const offeredDrafts = useRef(new Set<string>());
   const dirty = text !== (current?.markdown ?? blank);
   useEffect(() => {
-    if (!initialId) return;
+    if (!initialId) {
+      const candidate = newDrafts()[0];
+      if (candidate) considerDraft(candidate);
+      return;
+    }
     // A remembered note that was deleted elsewhere just leaves a new note open.
     const report = initialId === (requestedId ?? defaultId);
     if (cached) {
@@ -100,10 +127,17 @@ export function App({
     const controller = new AbortController();
     void fetched(api.get(initialId, controller.signal), initialId)
       .then((doc) => {
-        if (!controller.signal.aborted) show(doc);
+        if (!controller.signal.aborted) {
+          show(doc);
+          considerDraftForNote(doc);
+        }
       })
       .catch((error) => {
-        if (!controller.signal.aborted && report) setError(messageOf(error));
+        if (!controller.signal.aborted) {
+          const candidate = draftsForNote(initialId)[0];
+          if (candidate) considerDraft(candidate, undefined, true);
+          if (report) setError(messageOf(error));
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -114,7 +148,7 @@ export function App({
     return () => controller.abort();
   }, []);
   const { prefetch, load, forget } = usePrefetch(api, currentRef);
-  const { flush, save, unsaved, startSession, pause } = useAutosave({
+  const { flush, save, unsaved, startSession, pause, waitForSave } = useAutosave({
     api,
     upsert,
     text,
@@ -125,11 +159,15 @@ export function App({
     operation,
     setCurrent,
     setError,
-    onSaved: (doc) => {
+    onSaved: (doc, markdown, savedDraftKey) => {
       forget(doc.id);
       cacheNote(doc);
+      if (draftKeyRef.current === savedDraftKey && latestText.current === markdown)
+        clearDraft(savedDraftKey);
     },
     verifying: () => verified.current,
+    draftKey,
+    draftBase: current,
   });
   /** Blocking operations (loading, switching). Saves and uploads run separately and never block typing. */
   const run = useCallback(async (fn: () => Promise<void>) => {
@@ -150,6 +188,9 @@ export function App({
   }, []);
   /** Shows a document in a new session: a new editor and undo history, and no late responses. */
   const show = useCallback((doc?: Document) => {
+    const nextDraftKey = doc ? draftKeyForNote(doc.id) : newDraftKey();
+    draftKeyRef.current = nextDraftKey;
+    setDraftKey(nextDraftKey);
     currentRef.current = doc;
     if (doc) rememberNote(doc.id);
     latestText.current = doc?.markdown ?? blank;
@@ -170,6 +211,52 @@ export function App({
       /* location.href is always a valid URL in a browser. */
     }
   }, []);
+  function considerDraft(draft: LocalDraft, doc?: Document, asNew = false) {
+    if (offeredDrafts.current.has(draft.key)) return;
+    if (doc && draft.markdown === doc.markdown) {
+      clearDraft(draft.key);
+      return;
+    }
+    if (draft.markdown === latestText.current) return;
+    offeredDrafts.current.add(draft.key);
+    const stale = Boolean(doc && draft.base && draft.base.sha !== doc.sha);
+    const answer = window.confirm(
+      asNew
+        ? "元のノートを取得できません。下書きを新規ノートとして復元しますか？"
+        : stale
+          ? "元のノートは別の場所で更新されています。下書きを新規ノートとして復元しますか？"
+          : "このノートに未保存の下書きがあります。復元しますか？",
+    );
+    if (!answer) return;
+    // Never attach a stale draft to a newer SHA: even an explicit save must not overwrite it.
+    const base = asNew || stale ? undefined : doc;
+    const nextKey = base ? draftKeyForNote(base.id) : newDraftKey();
+    if (nextKey !== draft.key) {
+      if (saveDraft(nextKey, draft.markdown, base)) clearDraft(draft.key);
+    }
+    draftKeyRef.current = nextKey;
+    setDraftKey(nextKey);
+    currentRef.current = base;
+    setCurrent(base);
+    latestText.current = draft.markdown;
+    setText(draft.markdown);
+    verified.current = undefined;
+    startSession();
+    setNoteSession(++shownSession.current);
+    pause(
+      stale || asNew
+        ? "元のノートとは別に復元しました。⌘S で新規保存できます。"
+        : "下書きを復元しました。⌘S で保存できます。",
+    );
+  }
+  function considerDraftForNote(doc: Document) {
+    const candidate = draftsForNote(doc.id)[0];
+    if (candidate) considerDraft(candidate, doc);
+  }
+  function offerNewDraft() {
+    const candidate = newDrafts().find((draft) => draft.key !== draftKeyRef.current);
+    if (candidate) considerDraft(candidate);
+  }
   /**
    * Checks a note shown from the device cache. Saves wait briefly for the answer, so they are
    * rarely based on an unconfirmed SHA; a save for a page being left, or one after a slow or failed
@@ -193,23 +280,41 @@ export function App({
           // A save acknowledged first is newer than this answer, on screen and on the device.
           if (currentRef.current?.sha !== shown.sha) return;
           cacheNote(doc);
-          if (doc.sha === shown.sha) return;
+          if (doc.sha === shown.sha) {
+            if (unedited()) considerDraftForNote(doc);
+            return;
+          }
           if (!(await settle()) || currentRef.current?.sha !== shown.sha) return;
           // Unedited: show the newer version in a new session, so undo cannot return to the old one.
-          if (unedited()) show(doc);
+          if (unedited()) {
+            show(doc);
+            considerDraftForNote(doc);
+          }
           // Edited: keep the text on its cached base, so saving it would conflict; say so now.
           else pause(outdatedCopy);
         },
         async (error) => {
-          if (!isMissing(error)) return;
+          if (!isMissing(error)) {
+            if (session === shownSession.current && unedited()) considerDraftForNote(shown);
+            return;
+          }
           forgetDeleted(shown.id);
           if (session !== shownSession.current || !(await settle())) return;
           if (unedited()) {
+            const candidate = draftsForNote(shown.id).find(
+              (draft) => draft.markdown !== shown.markdown,
+            );
             select(undefined);
+            if (candidate) considerDraft(candidate, undefined, true);
             if (report) setError(messageOf(error));
             return;
           }
           // Never drop typed text: it stays open as a new note.
+          const nextDraftKey = newDraftKey();
+          clearDraft(draftKeyRef.current);
+          saveDraft(nextDraftKey, latestText.current);
+          draftKeyRef.current = nextDraftKey;
+          setDraftKey(nextDraftKey);
           currentRef.current = undefined;
           setCurrent(undefined);
           setError(messageOf(error));
@@ -243,13 +348,24 @@ export function App({
           !confirm("保存できなかった変更を破棄しますか？")
         )
           return;
+        const leavingKey = draftKeyRef.current;
         const copy = id ? cachedNote(id) : undefined;
         if (copy) {
+          clearDraft(leavingKey);
           select(copy);
           revalidate(copy, load(copy.id), true);
           return;
         }
-        select(id ? await fetched(load(id), id) : undefined);
+        if (id) {
+          const fresh = await fetched(load(id), id);
+          clearDraft(leavingKey);
+          select(fresh);
+          considerDraftForNote(fresh);
+        } else {
+          clearDraft(leavingKey);
+          select();
+          offerNewDraft();
+        }
       });
     },
     [run, select],
@@ -274,6 +390,45 @@ export function App({
     },
     [api],
   );
+  const currentPinned = useMemo(
+    () => Boolean(current && (docs.find((doc) => doc.id === current.id)?.pinned ?? current.pinned)),
+    [current, docs],
+  );
+  function togglePin() {
+    const doc = currentRef.current;
+    if (!doc) return;
+    const next = !(docs.find((item) => item.id === doc.id)?.pinned ?? Boolean(doc.pinned));
+    void run(async () => {
+      const result = await api.pin(doc.id, next);
+      setPinned(doc.id, result.pinned, doc.title);
+      if (currentRef.current?.id === doc.id) {
+        const updated: Document = { ...currentRef.current };
+        if (result.pinned) updated.pinned = true;
+        else delete updated.pinned;
+        currentRef.current = updated;
+        setCurrent(updated);
+      }
+    });
+  }
+  function deleteNote() {
+    const doc = currentRef.current;
+    if (!doc || area.current?.uploading) return;
+    void run(async () => {
+      const warning = unsaved() ? "\n保存されていない変更も破棄されます。" : "";
+      if (!confirm(`「${doc.title}」を削除しますか？${warning}`)) return;
+      const session = shownSession.current;
+      // Wait for a save already in flight, but do not write a draft we are about to discard.
+      await waitForSave();
+      if (session !== shownSession.current || currentRef.current?.id !== doc.id) return;
+      const target = currentRef.current;
+      await api.remove(target);
+      forget(doc.id);
+      clearDraft(draftKeyRef.current);
+      forgetDeleted(doc.id);
+      remove(doc.id);
+      select();
+    });
+  }
   function updateNote(next: string, persist = false) {
     latestText.current = next;
     setText(next);
@@ -287,6 +442,8 @@ export function App({
     text,
     save,
     switchTo,
+    togglePin,
+    deleteNote,
     area,
     finder,
     help,
@@ -390,6 +547,50 @@ export function App({
               <circle cx="10.5" cy="6" r="1" fill="currentColor" />
             </svg>
           </button>
+          {current && (
+            <button
+              type="button"
+              className={currentPinned ? "icon pinned" : "icon"}
+              aria-label={currentPinned ? "ピン留めを解除" : "ノートをピン留め"}
+              title={currentPinned ? "ピン留めを解除 (⌘⌥P)" : "ノートをピン留め (⌘⌥P)"}
+              aria-pressed={currentPinned}
+              aria-keyshortcuts="Meta+Alt+P"
+              disabled={busy}
+              onClick={togglePin}
+            >
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                <path
+                  d="M6 2.5h4l.5 4 2 2v1H8.75V13.5L8 14.5l-.75-1V9.5H3.5v-1l2-2 .5-4Z"
+                  fill={currentPinned ? "currentColor" : "none"}
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+          {current && (
+            <button
+              type="button"
+              className="icon"
+              aria-label="ノートを削除"
+              title="ノートを削除 (⌘⇧D)"
+              aria-keyshortcuts="Meta+Shift+D"
+              disabled={busy || uploading}
+              onClick={deleteNote}
+            >
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                <path
+                  d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.6 9h6.8l.6-9M7 7v4m2-4v4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className="icon"
@@ -451,6 +652,12 @@ export function App({
       <dialog ref={help} aria-label="ショートカット">
         <h2>ショートカット</h2>
         <ul>
+          <li>
+            <kbd>⌘⌥P</kbd> ノートをピン留め / 解除
+          </li>
+          <li>
+            <kbd>⌘⇧D</kbd> ノートを削除（確認あり）
+          </li>
           {shortcutHelp.map(([keys, label]) => (
             <li key={keys}>
               <kbd>{keys}</kbd> {label}

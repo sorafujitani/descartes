@@ -8,6 +8,7 @@ import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { App, autosaveTiming, uploadWait } from "./App";
 import { NotePalette, recentNotes } from "./NotePalette";
+import { draftKeyForNote, newDraftKey, saveDraft } from "./draftCache";
 import { cacheNote, cachedNote } from "./noteCache";
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // jsdom has no layout API. Geometry is asserted separately by the real Chromium Storybook suite.
@@ -90,6 +91,80 @@ const saved: Document = {
   sha: "1".repeat(40),
 };
 
+test("a local draft is never applied to another note and restores only after choosing it", async () => {
+  const other = {
+    ...saved,
+    id: "00000000-0000-0000-0000-000000000002",
+    title: "Other",
+    markdown: "# Other",
+  };
+  saveDraft(draftKeyForNote(saved.id), "# Draft\nlocal", saved);
+  const api = client("https://app.test", {}, async (url) =>
+    String(url).endsWith(saved.id) ? Response.json(saved) : Response.json(other),
+  );
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  try {
+    await mount(createElement(App, { api, initialId: other.id }));
+    assert.equal(editor().state.sliceDoc(), other.markdown);
+    assert.equal(confirm.mock.calls.length, 0);
+    await act(async () => root?.unmount());
+    root = undefined;
+    confirm.mockReturnValue(true);
+    await mount(createElement(App, { api, initialId: saved.id }));
+    assert.equal(editor().state.sliceDoc(), "# Draft\nlocal");
+    assert.equal(confirm.mock.calls.length, 1);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test("a new-note draft is recoverable with a choice and a saved draft is removed", async () => {
+  const key = newDraftKey();
+  saveDraft(key, "# Offline\nlocal");
+  const { api, writes } = recordingApi();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  try {
+    await mount(createElement(App, { api, initialId: null }));
+    assert.equal(editor().state.sliceDoc(), "# Offline\nlocal");
+    await saveNow();
+    assert.deepEqual(writes[0]?.body, { markdown: "# Offline\nlocal" });
+    assert.equal(JSON.parse(localStorage.getItem("noteDrafts") ?? "[]").length, 0);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test("recovering an outdated draft never writes over the newer server version", async () => {
+  fakeTimers();
+  const text = "# Draft\nold offline edits";
+  saveDraft(draftKeyForNote(saved.id), text, saved);
+  const newer = { ...saved, markdown: "# Draft\nnew", sha: "2".repeat(40) };
+  const { api, writes } = deviceCopyApi(Promise.resolve(Response.json(newer)));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  try {
+    await mount(createElement(App, { api, initialId: saved.id }));
+    assert.equal(editor().state.sliceDoc(), text);
+    await advance(autosaveTiming.max);
+    assert.equal(writes.length, 0);
+    await saveNow();
+    assert.deepEqual(writes, [{ method: "POST", body: { markdown: text } }]);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test("page hide checkpoints the latest untitled text even before the throttle expires", async () => {
+  fakeTimers();
+  const { api, writes } = recordingApi();
+  await mount(createElement(App, { api, initialId: null }));
+  await inputDocument("# \n書きかけ");
+  await act(async () => {
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  assert.equal(JSON.parse(localStorage.getItem("noteDrafts") ?? "[]")[0]?.markdown, "# \n書きかけ");
+  assert.equal(writes.length, 0);
+});
+
 test("selected document opens without waiting for the title index", async () => {
   const list = deferred<Response>();
   const api = client("https://app.test", {}, async (url) =>
@@ -104,6 +179,69 @@ test("selected document opens without waiting for the title index", async () => 
   await act(async () => {
     list.resolve(Response.json({ items: [], next: null }));
   });
+});
+
+test("delete waits for a pending save and a slow list cannot restore the deleted title", async () => {
+  const list = deferred<Response>();
+  const save = deferred<Response>();
+  const remove = vi.fn(async (_body: RequestInit["body"]) => Response.json({ deleted: true }));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  localStorage.setItem(
+    "noteList",
+    JSON.stringify({ docs: [{ id: saved.id, title: saved.title }] }),
+  );
+  const api = client("https://app.test", {}, async (url, init) => {
+    if (init?.method === "PUT") return save.promise;
+    if (init?.method === "DELETE") return remove(init.body);
+    return String(url).includes("?cursor=") ? list.promise : Response.json(saved);
+  });
+  try {
+    await mount(createElement(App, { api, initialId: saved.id }));
+    await click("ノートを削除");
+    assert.equal(remove.mock.calls.length, 0);
+    assert.equal(editor().state.doc.toString(), saved.markdown);
+
+    const markdown = "# Edited";
+    await inputDocument(markdown);
+    await saveNow();
+    await inputDocument("# Unsaved");
+    confirm.mockReturnValue(true);
+    await click("ノートを削除");
+    assert.match(confirm.mock.lastCall?.[0] ?? "", /保存されていない変更/);
+    assert.equal(remove.mock.calls.length, 0);
+    const sha = "2".repeat(40);
+    await act(async () => save.resolve(Response.json({ ...saved, markdown, sha })));
+    assert.deepEqual(remove.mock.calls, [[JSON.stringify({ sha })]]);
+    assert.equal(editor().state.doc.toString(), "# ");
+    assert.equal(new URLSearchParams(location.search).has("doc"), false);
+
+    await act(async () =>
+      list.resolve(Response.json({ items: [{ id: saved.id, title: saved.title }], next: null })),
+    );
+    await click("ノート一覧");
+    assert.equal(host.textContent?.includes(saved.title), false);
+    assert.deepEqual(JSON.parse(localStorage.getItem("noteList") ?? "null")?.docs, []);
+    assert.deepEqual(JSON.parse(localStorage.getItem("recentNotes") ?? "null"), []);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test("a rejected delete keeps the open note and its draft", async () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const api = client("https://app.test", {}, async (url, init) => {
+    if (init?.method === "DELETE") return Response.json({ error: "Conflict" }, { status: 409 });
+    return Response.json(String(url).includes("?cursor=") ? { items: [], next: null } : saved);
+  });
+  try {
+    await mount(createElement(App, { api, initialId: saved.id }));
+    await inputDocument("# Draft\nUnsaved");
+    await click("ノートを削除");
+    assert.equal(editor().state.doc.toString(), "# Draft\nUnsaved");
+    assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Conflict/);
+  } finally {
+    confirm.mockRestore();
+  }
 });
 
 test("checking a task stays on the note and saves without a mode switch", async () => {
@@ -124,7 +262,7 @@ test("checking a task stays on the note and saves without a mode switch", async 
   assert.equal(host.querySelector("textarea"), null);
   assert.equal(box.checked, true);
   assert.equal(requests.length, 1);
-  assert.equal((await requests[0].json()).markdown, "# Draft\n- [x] a");
+  assert.equal((await requests[0]!.json()).markdown, "# Draft\n- [x] a");
 });
 
 test("saving allows typing, preserves later edits, uses the acknowledged SHA, and prevents duplicate POSTs", async () => {
@@ -156,9 +294,9 @@ test("saving allows typing, preserves later edits, uses the acknowledged SHA, an
   assert.equal(host.querySelector('[role="status"]'), null);
   await saveNow();
   assert.equal(requests.length, 2);
-  assert.equal(requests[1].method, "PUT");
-  assert.equal(new URL(requests[1].url).pathname, "/api/docs/" + saved.id);
-  assert.deepEqual(await requests[1].json(), { markdown: "# Draft\nLater", sha: saved.sha });
+  assert.equal(requests[1]!.method, "PUT");
+  assert.equal(new URL(requests[1]!.url).pathname, "/api/docs/" + saved.id);
+  assert.deepEqual(await requests[1]!.json(), { markdown: "# Draft\nLater", sha: saved.sha });
 });
 
 test("a conflict never clears the draft and the editor can retry", async () => {
@@ -210,8 +348,8 @@ test("rapid task changes serialize writes using the latest acknowledged SHA", as
   await mount(createElement(App, { api, initialId: saved.id }));
   await act(async () => {
     const boxes = host.querySelectorAll<HTMLInputElement>('.note input[type="checkbox"]');
-    boxes[0].click();
-    boxes[1].click();
+    boxes[0]!.click();
+    boxes[1]!.click();
   });
   assert.equal(requests.length, 1);
   assert.equal(editor().state.readOnly, false);
@@ -222,7 +360,7 @@ test("rapid task changes serialize writes using the latest acknowledged SHA", as
     );
   });
   assert.equal(requests.length, 2);
-  assert.deepEqual(await requests[1].json(), { markdown: latest, sha: "2".repeat(40) });
+  assert.deepEqual(await requests[1]!.json(), { markdown: latest, sha: "2".repeat(40) });
   assert.equal(editor().state.sliceDoc(), latest);
 });
 
@@ -248,7 +386,7 @@ test("live task editing preserves CRLF and full-document formatting", async () =
   await act(async () => {
     host.querySelector<HTMLInputElement>('.note input[type="checkbox"]')!.click();
   });
-  assert.equal((await requests[0].json()).markdown, markdown.replace("- [ ] a", "- [x] a"));
+  assert.equal((await requests[0]!.json()).markdown, markdown.replace("- [ ] a", "- [x] a"));
 });
 
 test("full-text search debounces input and ignores a stale response even when transport ignores abort", async () => {
@@ -256,7 +394,7 @@ test("full-text search debounces input and ignores a stale response even when tr
   const searches: {
     query: string;
     response: ReturnType<typeof deferred<Response>>;
-    signal?: AbortSignal | null;
+    signal?: AbortSignal | null | undefined;
   }[] = [];
   const api = client("https://app.test", {}, async (url, init) => {
     const response = deferred<Response>();
@@ -294,9 +432,9 @@ test("full-text search debounces input and ignores a stale response even when tr
     searches.map((search) => search.query),
     ["old", "new"],
   );
-  assert.equal(searches[0].signal?.aborted, true);
+  assert.equal(searches[0]!.signal?.aborted, true);
   await act(async () => {
-    searches[1].response.resolve(
+    searches[1]!.response.resolve(
       Response.json({
         items: [{ id: "new", title: "New match", snippet: "body", rank: 1 }],
         next: null,
@@ -304,7 +442,7 @@ test("full-text search debounces input and ignores a stale response even when tr
     );
   });
   await act(async () => {
-    searches[0].response.resolve(
+    searches[0]!.response.resolve(
       Response.json({
         items: [{ id: "old", title: "Stale match", snippet: "", rank: 1 }],
         next: null,
@@ -360,8 +498,8 @@ test("typing autosaves once after a pause, coalescing every keystroke into one c
   assert.equal(host.querySelector('[role="status"]'), null, "no 'unsaved' status text");
   await advance(autosaveTiming.idle);
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].request.method, "PUT");
-  assert.deepEqual(writes[0].body, { markdown: "# Draft\nabc", sha: saved.sha });
+  assert.equal(writes[0]!.request.method, "PUT");
+  assert.deepEqual(writes[0]!.body, { markdown: "# Draft\nabc", sha: saved.sha });
   await advance(autosaveTiming.max * 2);
   assert.equal(writes.length, 1, "a saved note is not written again");
 });
@@ -402,7 +540,7 @@ test("continuous typing is still saved at the maximum interval", async () => {
     await advance(1_000);
   }
   assert.equal(writes.length, 1);
-  assert.ok(writes[0].body.markdown.length > "# Draft\n".length);
+  assert.ok(writes[0]!.body.markdown.length > "# Draft\n".length);
   assert.equal(editor().state.readOnly, false, "autosave never blocks typing");
 });
 
@@ -466,7 +604,7 @@ test("switching documents saves first instead of asking to discard", async () =>
   await click("新規ノート");
   assert.equal(confirm.mock.calls.length, 0);
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].body.markdown, "# Draft\nunsaved");
+  assert.equal(writes[0]!.body.markdown, "# Draft\nunsaved");
   assert.equal(editor().state.sliceDoc(), "# ");
   confirm.mockRestore();
 });
@@ -481,8 +619,8 @@ test("hiding the page saves immediately with a keepalive request", async () => {
   });
   visibility.mockRestore();
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].request.keepalive, true);
-  assert.equal(writes[0].body.markdown, "# Draft\nbackground");
+  assert.equal(writes[0]!.request.keepalive, true);
+  assert.equal(writes[0]!.body.markdown, "# Draft\nbackground");
 });
 
 test("the last title list is shown at once and an unchanged list is revalidated with its ETag", async () => {
@@ -694,7 +832,7 @@ async function leaveWhileChecking(waiting: boolean) {
   assert.deepEqual(writes, [
     { method: "PUT", body: { markdown: "# Draft\nleaving", sha: saved.sha } },
   ]);
-  assert.equal(requests[0].keepalive, true);
+  assert.equal(requests[0]!.keepalive, true);
   await act(async () => {
     read.resolve(Response.json(saved));
   });
@@ -718,7 +856,7 @@ test("a check of a device copy that never answers delays saves only briefly", as
   assert.deepEqual(writes, [
     { method: "PUT", body: { markdown: "# Draft\nslow network", sha: saved.sha } },
   ]);
-  assert.equal(requests[0].keepalive, false);
+  assert.equal(requests[0]!.keepalive, false);
   // Later saves, and switching notes, no longer wait for it.
   await inputDocument("# Draft\nslow network, more");
   await click("新規ノート");
@@ -939,7 +1077,7 @@ test("a pasted image is inserted on its own line where the caret was, while edit
   const file = imageFile();
   await paste([file]);
   assert.equal(uploads.length, 1);
-  assert.equal(uploads[0].body, file, "a small image is sent as it is");
+  assert.equal(uploads[0]!.body, file, "a small image is sent as it is");
   assert.equal(uploading(), 1);
   assert.equal(editor().state.readOnly, false, "uploading never blocks typing");
   // Text typed before and after that place meanwhile; a save made now has no placeholder.
@@ -957,7 +1095,7 @@ test("a pasted image is inserted on its own line where the caret was, while edit
     ["# Draft\nzero one\ntwo three"],
   );
   await act(async () => {
-    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+    uploads[0]!.response.resolve(Response.json({ path: asset(1) }));
   });
   assert.equal(editor().state.sliceDoc(), `# Draft\nzero one\n![画像](${asset(1)})\ntwo three`);
   assert.equal(uploading(), 0);
@@ -985,12 +1123,12 @@ test("chosen images are uploaded one by one and inserted in order below the care
   });
   assert.equal(uploads.length, 1, "one upload at a time");
   await act(async () => {
-    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+    uploads[0]!.response.resolve(Response.json({ path: asset(1) }));
   });
   assert.equal(uploads.length, 2);
   assert.equal(uploading(), 1);
   await act(async () => {
-    uploads[1].response.resolve(Response.json({ path: asset(2) }));
+    uploads[1]!.response.resolve(Response.json({ path: asset(2) }));
   });
   const text = `# Draft\nend\n![画像](${asset(1)})\n![画像](${asset(2)})\n`;
   assert.equal(editor().state.sliceDoc(), text);
@@ -1004,7 +1142,7 @@ test("a failed upload removes its placeholder and shows why", async () => {
   await paste([imageFile()]);
   assert.equal(uploading(), 1);
   await act(async () => {
-    uploads[0].response.resolve(
+    uploads[0]!.response.resolve(
       Response.json({ error: "PNG、JPEG、WebPの画像を選んでください。" }, { status: 415 }),
     );
   });
@@ -1040,7 +1178,7 @@ test("switching notes inserts and saves an image still uploading first", async (
   assert.equal(writes.length, 0);
   assert.equal(editor().state.sliceDoc(), "# Draft\nbody");
   await act(async () => {
-    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+    uploads[0]!.response.resolve(Response.json({ path: asset(1) }));
   });
   await act(async () => {});
   assert.deepEqual(
@@ -1063,7 +1201,7 @@ test("closing the page while an image is uploading into an unedited note asks fi
   assert.equal(editor().state.sliceDoc(), "# Draft\nbody", "the note itself is unedited");
   assert.equal(close(), true, "the image is not in the note yet");
   await act(async () => {
-    uploads[0].response.resolve(Response.json({ error: "Too large." }, { status: 413 }));
+    uploads[0]!.response.resolve(Response.json({ error: "Too large." }, { status: 413 }));
   });
   assert.equal(close(), false);
 });
@@ -1096,7 +1234,7 @@ test("switching notes waits a bounded time for images and then asks before dropp
   // Each image may take almost the whole timeout; the second is still uploading after the wait.
   await advance(attachTimeout - 1_000);
   await act(async () => {
-    uploads[0].response.resolve(Response.json({ path: asset(1) }));
+    uploads[0]!.response.resolve(Response.json({ path: asset(1) }));
   });
   await advance(uploadWait - attachTimeout + 1_000);
   assert.equal(confirm.mock.calls.length, 1);
@@ -1109,7 +1247,7 @@ test("switching notes waits a bounded time for images and then asks before dropp
   assert.equal(uploading(), 1, "declining keeps the note and its upload");
   assert.equal(editor().state.readOnly, false);
   await act(async () => {
-    uploads[1].response.resolve(Response.json({ path: asset(2) }));
+    uploads[1]!.response.resolve(Response.json({ path: asset(2) }));
   });
   assert.equal(
     editor().state.sliceDoc(),
@@ -1140,7 +1278,7 @@ async function uploadWhileChecking(uploaded: boolean) {
     "nothing is decided yet",
   );
   await act(async () => {
-    uploads[0].response.resolve(
+    uploads[0]!.response.resolve(
       uploaded
         ? Response.json({ path: asset(1) })
         : Response.json({ error: "Too large." }, { status: 413 }),
@@ -1227,4 +1365,119 @@ test("a query without matching titles offers to search the text", async () => {
   });
   assert.equal(mode.checked, true);
   assert.equal(field.value, "本文の言葉");
+});
+
+test("pinning puts the note at the top of the switcher, title search, and full-text search", async () => {
+  const alpha: Document = {
+    id: "00000000-0000-0000-0000-000000000011",
+    title: "Alpha note",
+    markdown: "# Alpha note\nshared",
+    sha: "1".repeat(40),
+  };
+  const zeta: Document = {
+    id: "00000000-0000-0000-0000-000000000012",
+    title: "Zeta note",
+    markdown: "# Zeta note\nshared",
+    sha: "2".repeat(40),
+  };
+  let pinned = false;
+  const pinCalls: { path: string; body: string }[] = [];
+  const api = client("https://app.test", {}, async (url, init) => {
+    const parsed = new URL(String(url));
+    if (init?.method === "PUT" && parsed.pathname.endsWith("/pin")) {
+      const body = String(init.body);
+      pinCalls.push({ path: parsed.pathname, body });
+      pinned = Boolean(JSON.parse(body).pinned);
+      return Response.json({ id: zeta.id, pinned });
+    }
+    if (parsed.pathname === "/api/docs") {
+      return Response.json({
+        items: [
+          { id: alpha.id, title: alpha.title },
+          { id: zeta.id, title: zeta.title, ...(pinned ? { pinned: true } : {}) },
+        ],
+        next: null,
+      });
+    }
+    if (parsed.pathname === "/api/search") {
+      return Response.json({
+        items: [
+          { id: alpha.id, title: alpha.title, snippet: "shared", rank: 0 },
+          {
+            id: zeta.id,
+            title: zeta.title,
+            snippet: "shared",
+            rank: 1,
+            ...(pinned ? { pinned: true } : {}),
+          },
+        ],
+        next: null,
+      });
+    }
+    return Response.json(
+      parsed.pathname.endsWith(alpha.id) ? alpha : { ...zeta, ...(pinned ? { pinned: true } : {}) },
+    );
+  });
+  await mount(createElement(App, { api, initialId: zeta.id }));
+  await click("ノートをピン留め");
+  assert.deepEqual(pinCalls, [
+    { path: `/api/docs/${zeta.id}/pin`, body: JSON.stringify({ pinned: true }) },
+  ]);
+  assert.equal(button("ピン留めを解除").getAttribute("aria-pressed"), "true");
+
+  await click("ノート一覧");
+  const palette = host.querySelector(".palette")!;
+  assert.match(palette.textContent!, /ピン留め/);
+  const initialButtons = [...palette.querySelectorAll<HTMLButtonElement>(".palette-list button")];
+  assert.deepEqual(
+    initialButtons.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+
+  // Title search ranks the pinned note first even though Alpha comes alphabetically earlier.
+  const search = palette.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await input(search, "note");
+  const titleButtons = [...palette.querySelectorAll<HTMLButtonElement>(".palette-list button")];
+  assert.deepEqual(
+    titleButtons.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+
+  // Full-text search also ranks the pinned note first even with a lower match rank.
+  vi.useFakeTimers();
+  await act(async () => {
+    palette.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  });
+  await input(search, "shared");
+  await advance(250);
+  const fullTextTitles = [...palette.querySelectorAll<HTMLElement>(".palette-list .palette-title")];
+  assert.deepEqual(
+    fullTextTitles.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+  vi.useRealTimers();
+
+  // Unpinning restores normal full-text rank and removes the ピン留め section.
+  await act(async () => {
+    palette.dispatchEvent(new Event("close"));
+  });
+  await click("ピン留めを解除");
+  assert.equal(pinned, false);
+  await click("ノート一覧");
+  vi.useFakeTimers();
+  await input(search, "shared");
+  await advance(250);
+  const unpinnedFullTextTitles = [
+    ...palette.querySelectorAll<HTMLElement>(".palette-list .palette-title"),
+  ];
+  assert.deepEqual(
+    unpinnedFullTextTitles.map((node) => node.textContent),
+    ["Alpha note", "Zeta note"],
+  );
+  vi.useRealTimers();
+  await act(async () => {
+    palette.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  });
+  await input(search, "");
+  assert.equal(palette.textContent!.includes("ピン留め"), false);
 });

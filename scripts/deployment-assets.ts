@@ -3,7 +3,7 @@ export function frontendAssets(html: string): string[] {
   const assets = new Set<string>();
   for (const match of html.matchAll(/\s(?:src|href)\s*=\s*["']([^"']+)["']/g)) {
     const path = match[1];
-    if (!path.startsWith("/assets/")) continue;
+    if (path === undefined || !path.startsWith("/assets/")) continue;
     if (!/^\/assets\/(?:[\w-]+\/)*[\w.-]+\.(?:js|css)$/.test(path) || path.includes(".."))
       throw new Error("Invalid frontend asset path.");
     assets.add(path);

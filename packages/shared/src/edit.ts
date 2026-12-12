@@ -2,7 +2,7 @@ export type Span = { start: number; end: number };
 export const shortcutHelp = [
   ["⌘N", "新規ノート"],
   ["⌘S", "保存"],
-  ["⌘P", "ノートを切り替える（最近使ったノートが先頭）"],
+  ["⌘P", "ノートを切り替える（ピン留め・最近使ったノートが先頭）"],
   ["Tab（⌘P の検索欄）", "本文も検索 / タイトルだけ検索"],
   ["⌘E", "インラインコード"],
   ["⌘F、⌘G / ⌘⇧G", "本文検索、次 / 前の一致"],
@@ -53,13 +53,18 @@ function lineAt(text: string, caret: number) {
   const stop = end < 0 ? text.length : end;
   return { start, stop, line: text.slice(start, stop) };
 }
+function leadingWhitespace(line: string) {
+  return /^[ \t]*/.exec(line)?.[0] ?? "";
+}
 /** Only delimiter lines can change the fence state. Don't split a long note on every Return. */
 function fenceBefore(text: string, start: number) {
   const fence = new Fence();
   const prefix = text.slice(0, start);
   if (!prefix.includes("```") && !prefix.includes("~~~")) return fence;
-  for (const match of prefix.matchAll(/(?:^|\n)[ \t]*((?:`{3,}|~{3,})[^\n]*)/g))
-    fence.consumes(match[1]);
+  for (const match of prefix.matchAll(/(?:^|\n)[ \t]*((?:`{3,}|~{3,})[^\n]*)/g)) {
+    const delimiter = match[1];
+    if (delimiter !== undefined) fence.consumes(delimiter);
+  }
   return fence;
 }
 function fenced(text: string, start: number, line: string) {
@@ -81,24 +86,28 @@ type ListLine = {
   next: string;
 };
 function listLine(line: string): ListLine | undefined {
-  const match = listPattern.exec(line)!;
-  const [, quote, indent, marker, box] = match;
+  const match = listPattern.exec(line);
+  if (!match) return;
+  const quote = match[1] ?? "";
+  const indent = match[2] ?? "";
+  const marker = match[3];
+  const box = match[4];
   if (!quote && !marker) return;
-  const number = marker && /^(\d+)([.)])$/.exec(marker);
+  const number = marker ? /^(\d+)([.)])$/.exec(marker) : undefined;
+  const value = number?.[1];
+  const delimiter = number?.[2];
+  const nextMarker =
+    marker && value !== undefined && delimiter !== undefined
+      ? String(Number(value) + 1) + delimiter
+      : marker;
   const quoted = quote && !/[ \t]$/.test(quote) ? quote + " " : quote;
   return {
     length: match[0].length,
     quote,
     indent,
-    marker,
     task: Boolean(box),
-    next:
-      quoted +
-      (marker
-        ? indent +
-          (number ? String(Number(number[1]) + 1) + number[2] : marker) +
-          (box ? " [ ] " : " ")
-        : ""),
+    next: quoted + (nextMarker ? indent + nextMarker + (box ? " [ ] " : " ") : ""),
+    ...(marker !== undefined ? { marker } : {}),
   };
 }
 function replace(
@@ -146,7 +155,7 @@ export function closeFence(text: string, caret: number) {
       }
     }
   if (closed && alone.delimiter) return;
-  const indent = /^[ \t]*/.exec(line)![0];
+  const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
   return replace(
     text,
     caret,
@@ -194,19 +203,41 @@ const orderedItem = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/;
  * and delimiter; deeper lines are skipped), so inserting an item keeps 1, 2, 3… in order.
  */
 export function renumberAfter(text: string, at: number) {
+  if (!Number.isInteger(at) || at < 0 || at > text.length) return text;
   const lines = text.split("\n");
-  let index = text.slice(0, at).split("\n").length - 1;
-  const first = orderedItem.exec(lines[index]);
-  if (!first) return text;
-  let number = Number(first[2]);
-  for (index++; index < lines.length; index++) {
-    const line = lines[index];
-    const indent = /^[ \t]*/.exec(line)![0];
-    if (indent.length > first[1].length && line.trim()) continue;
+  const index = text.slice(0, at).split("\n").length - 1;
+  const firstLine = lines[index];
+  const first = firstLine === undefined ? undefined : orderedItem.exec(firstLine);
+  const firstIndent = first?.[1];
+  const firstNumber = first?.[2];
+  const firstDelimiter = first?.[3];
+  if (
+    firstLine === undefined ||
+    firstIndent === undefined ||
+    firstNumber === undefined ||
+    firstDelimiter === undefined
+  )
+    return text;
+  let number = Number(firstNumber);
+  for (let nextIndex = index + 1; nextIndex < lines.length; nextIndex++) {
+    const line = lines[nextIndex];
+    if (line === undefined) break;
+    const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+    if (indent.length > firstIndent.length && line.trim()) continue;
     const item = orderedItem.exec(line);
-    if (!item || item[1] !== first[1] || item[3] !== first[3]) break;
+    const itemIndent = item?.[1];
+    const itemNumber = item?.[2];
+    const itemDelimiter = item?.[3];
+    if (
+      itemIndent === undefined ||
+      itemNumber === undefined ||
+      itemDelimiter === undefined ||
+      itemIndent !== firstIndent ||
+      itemDelimiter !== firstDelimiter
+    )
+      break;
     number++;
-    lines[index] = item[1] + number + line.slice(item[1].length + item[2].length);
+    lines[nextIndex] = itemIndent + number + line.slice(itemIndent.length + itemNumber.length);
   }
   return lines.join("\n");
 }
@@ -216,32 +247,55 @@ export function renumberAfter(text: string, at: number) {
  * an item. Nested lists whose first item was just created start at 1 (see indentItem).
  */
 function renumberList(lines: string[], index: number) {
-  const item = orderedItem.exec(lines[index] ?? "");
-  if (!item) return;
-  const belongs = (line: string) => {
-    const other = orderedItem.exec(line);
-    if (other)
-      return other[1] === item[1] && other[3] === item[3]
-        ? "item"
-        : other[1].length > item[1].length
-          ? "child"
-          : undefined;
-    const indent = /^[ \t]*/.exec(line)![0];
-    return line.trim() && indent.length > item[1].length ? "child" : undefined;
+  const line = lines[index];
+  const item = line === undefined ? undefined : orderedItem.exec(line);
+  const indent = item?.[1];
+  const delimiter = item?.[3];
+  if (line === undefined || !item || indent === undefined || delimiter === undefined) return;
+  const belongs = (current: string | undefined) => {
+    if (current === undefined) return;
+    const other = orderedItem.exec(current);
+    if (other) {
+      const otherIndent = other[1];
+      const otherDelimiter = other[3];
+      if (otherIndent === indent && otherDelimiter === delimiter) return "item";
+      if (otherIndent !== undefined && otherIndent.length > indent.length) return "child";
+      return;
+    }
+    const currentIndent = /^[ \t]*/.exec(current)?.[0] ?? "";
+    return current.trim() && currentIndent.length > indent.length ? "child" : undefined;
   };
   let first = index;
   while (first > 0 && belongs(lines[first - 1])) first--;
-  while (!orderedItem.exec(lines[first]) || orderedItem.exec(lines[first])![1] !== item[1]) first++;
+  while (first < lines.length) {
+    const firstItem = orderedItem.exec(lines[first] ?? "");
+    if (firstItem?.[1] === indent) break;
+    first++;
+  }
+  if (first >= lines.length) return;
   const members: number[] = [];
   for (let at = first; at < lines.length; at++) {
     const kind = belongs(lines[at]);
     if (!kind) break;
     if (kind === "item") members.push(at);
   }
-  let number = Math.min(...members.map((at) => Number(orderedItem.exec(lines[at])![2])));
+  if (!members.length) return;
+  const numbers = members.flatMap((at) => {
+    const match = orderedItem.exec(lines[at] ?? "");
+    const number = match?.[2];
+    return number === undefined ? [] : [Number(number)];
+  });
+  if (!numbers.length) return;
+  let number = Math.min(...numbers);
   for (const at of members) {
-    const match = orderedItem.exec(lines[at])!;
-    lines[at] = match[1] + number++ + lines[at].slice(match[1].length + match[2].length);
+    const current = lines[at];
+    const match = orderedItem.exec(current ?? "");
+    const currentIndent = match?.[1];
+    const currentNumber = match?.[2];
+    if (current === undefined || currentIndent === undefined || currentNumber === undefined)
+      continue;
+    lines[at] =
+      currentIndent + number++ + current.slice(currentIndent.length + currentNumber.length);
   }
 }
 /** Markers both editors replace with a dot, checkbox or quote bar (hidden, removed as one). */
@@ -258,8 +312,17 @@ export function markerEnd(line: string) {
 export function deleteMarker(text: string, caret: number) {
   const { start, line } = lineAt(text, caret);
   const match = styledMarker.exec(line) ?? /^()(#{1,6} )/.exec(line);
-  if (!match || caret !== start + match[0].length || fenced(text, start, line)) return;
-  return replace(text, start + match[1].length, caret, "", start + match[1].length);
+  const marker = match?.[0];
+  const indent = match?.[1];
+  if (
+    !match ||
+    marker === undefined ||
+    indent === undefined ||
+    caret !== start + marker.length ||
+    fenced(text, start, line)
+  )
+    return;
+  return replace(text, start + indent.length, caret, "", start + indent.length);
 }
 /**
  * Delete at the end of a line joins the next bullet, task or quote line without its marker
@@ -270,11 +333,12 @@ export function joinNextItem(text: string, caret: number) {
   if (caret !== stop || stop >= text.length || fenced(text, start, line)) return;
   const next = lineAt(text, stop + 1);
   const marker = styledMarker.exec(next.line) ?? orderedItem.exec(next.line);
-  if (!marker || fenced(text, next.start, next.line)) return;
+  const markerText = marker?.[0];
+  if (!marker || markerText === undefined || fenced(text, next.start, next.line)) return;
   const textStart =
     next.start +
-    marker[0].length +
-    (/^[ \t]/.test(next.line.slice(marker[0].length)) && !styledMarker.exec(next.line) ? 1 : 0);
+    markerText.length +
+    (/^[ \t]/.test(next.line.slice(markerText.length)) && !styledMarker.exec(next.line) ? 1 : 0);
   return replace(text, caret, textStart, "", caret);
 }
 /** ⌘Backspace in a bullet/task/quote deletes back to its text, not the marker too. */
@@ -287,7 +351,7 @@ export function deleteToMarker(text: string, caret: number) {
 /** Return inside a fenced code block keeps the current line's indentation. */
 export function codeIndent(text: string, caret: number) {
   const { start, line } = lineAt(text, caret);
-  const indent = /^[ \t]*/.exec(line.slice(0, caret - start))![0];
+  const indent = /^[ \t]*/.exec(line.slice(0, caret - start))?.[0] ?? "";
   if (!indent || /^[ \t]*(`{3,}|~{3,})/.test(line) || !fenced(text, start, line)) return;
   return replace(text, caret, caret, "\n" + indent, caret + 1 + indent.length);
 }
@@ -326,24 +390,39 @@ export function indentItem(text: string, caret: number, outdent: boolean) {
   // starts at 1.
   const lines = moved.text.split("\n");
   const index = text.slice(0, start).split("\n").length - 1;
-  const current = orderedItem.exec(lines[index])!;
-  let previous = index - 1;
-  while (
-    previous >= 0 &&
-    lines[previous].trim() &&
-    /^[ \t]*/.exec(lines[previous])![0].length > current[1].length
+  const currentLine = lines[index];
+  const current = currentLine === undefined ? undefined : orderedItem.exec(currentLine);
+  const currentIndent = current?.[1];
+  const currentNumber = current?.[2];
+  if (
+    currentLine === undefined ||
+    current === undefined ||
+    currentIndent === undefined ||
+    currentNumber === undefined
   )
+    return moved;
+  let previous = index - 1;
+  while (previous >= 0) {
+    const previousLine = lines[previous];
+    if (
+      previousLine === undefined ||
+      !previousLine.trim() ||
+      leadingWhitespace(previousLine).length <= currentIndent.length
+    )
+      break;
     previous--;
-  const sibling = previous >= 0 && orderedItem.exec(lines[previous]);
+  }
+  const sibling = previous >= 0 ? orderedItem.exec(lines[previous] ?? "") : undefined;
   let shift = 0;
-  if (!outdent && (!sibling || sibling[1] !== current[1])) {
-    lines[index] = current[1] + "1" + lines[index].slice(current[1].length + current[2].length);
-    shift = 1 - current[2].length;
+  if (!outdent && sibling?.[1] !== currentIndent) {
+    lines[index] =
+      currentIndent + "1" + currentLine.slice(currentIndent.length + currentNumber.length);
+    shift = 1 - currentNumber.length;
   }
   renumberList(lines, index);
   if (index > 0) renumberList(lines, index - 1);
   for (let at = index + 1; at < lines.length; at++)
-    if (orderedItem.exec(lines[at])) {
+    if (orderedItem.exec(lines[at] ?? "")) {
       renumberList(lines, at);
       break;
     }
@@ -405,14 +484,23 @@ const taskLinePattern =
   /^((?:[ \t]*>)*[ \t]*)(?:([-*+]|\d{1,9}[.)])(?=[ \t]|$))?([ \t]*)(\[[ xX]\])?/;
 type TaskLine = { prefix: string; marker?: string; gap: string; box?: string; rest: string };
 function taskLine(line: string): TaskLine | undefined {
-  const match = taskLinePattern.exec(line)!;
-  const [, prefix, marker, gap] = match;
+  const match = taskLinePattern.exec(line);
+  if (!match) return;
+  const prefix = match[1] ?? "";
+  const marker = match[2];
+  const gap = match[3] ?? "";
   const box = marker && gap ? match[4] : undefined;
   const rest = line.slice((prefix + (marker ?? "") + gap + (box ?? "")).length);
   // Headings (including the title line) stay headings.
-  const level = /^#*/.exec(rest)![0].length;
+  const level = /^#*/.exec(rest)?.[0].length ?? 0;
   if (!marker && level >= 1 && level <= 6 && (rest[level] ?? " ") === " ") return;
-  return { prefix, marker, gap, box, rest };
+  return {
+    prefix,
+    gap,
+    rest,
+    ...(marker !== undefined ? { marker } : {}),
+    ...(box !== undefined ? { box } : {}),
+  };
 }
 const taskText = (task: TaskLine) =>
   task.prefix + (task.marker ?? "") + task.gap + (task.box ?? "") + task.rest;
@@ -562,6 +650,14 @@ export function pasteLink(text: string, span: Span, pasted: string) {
  * selection on the moved text. Mirrors the Mac app.
  */
 export function moveLines(text: string, span: Span, up: boolean) {
+  if (
+    !Number.isInteger(span.start) ||
+    !Number.isInteger(span.end) ||
+    span.start < 0 ||
+    span.start > span.end ||
+    span.end > text.length
+  )
+    return;
   const lines = text.split("\n");
   const first = text.slice(0, span.start).split("\n").length - 1;
   let endAt = span.end;
@@ -570,6 +666,7 @@ export function moveLines(text: string, span: Span, up: boolean) {
   if (up ? first === 0 : last === lines.length - 1) return;
   const block = lines.slice(first, last + 1);
   const other = up ? lines[first - 1] : lines[last + 1];
+  if (other === undefined) return;
   const shift = up ? -1 : 1;
   const result = up
     ? [...lines.slice(0, first - 1), ...block, other, ...lines.slice(last + 1)]
@@ -578,26 +675,30 @@ export function moveLines(text: string, span: Span, up: boolean) {
   // moved lines belong to (their numbers can change width, e.g. 9 → 10).
   const position = (at: number) => {
     const before = text.slice(0, at).split("\n");
-    return { line: before.length - 1 + shift, column: before.at(-1)!.length };
+    return { line: before.length - 1 + shift, column: (before.at(-1) ?? "").length };
   };
   // A selection ending just after a line break ends with the moved block (its last line may
   // become the note's last line, without a break after it).
   const trailing = span.end > endAt;
-  const anchors = [position(span.start), position(endAt)];
+  const startAnchor = position(span.start);
+  const endAnchor = position(endAt);
   const widths = result.map((line) => line.length);
   for (let at = first + shift; at <= last + shift; at++) renumberList(result, at);
   renumberList(result, up ? last : first);
   const offset = ({ line, column }: { line: number; column: number }) => {
-    const grown = result[line].length - widths[line];
-    const number = orderedItem.exec(result[line]);
-    const moved = grown && number && column >= number[0].length ? grown : 0;
+    const current = result[line] ?? "";
+    const originalWidth = widths[line] ?? current.length;
+    const grown = current.length - originalWidth;
+    const number = orderedItem.exec(current);
+    const marker = number?.[0];
+    const moved = grown && marker !== undefined && column >= marker.length ? grown : 0;
     let at = 0;
-    for (let index = 0; index < line; index++) at += result[index].length + 1;
+    for (let index = 0; index < line; index++) at += (result[index] ?? "").length + 1;
     return at + column + moved;
   };
   const joined = result.join("\n");
-  const end = Math.min(joined.length, offset(anchors[1]) + (trailing ? 1 : 0));
-  return { text: joined, start: Math.min(offset(anchors[0]), end), end };
+  const end = Math.min(joined.length, offset(endAnchor) + (trailing ? 1 : 0));
+  return { text: joined, start: Math.min(offset(startAnchor), end), end };
 }
 /** The URL of a Markdown link or bare URL at `offset` in `line`, for ⌘-click. */
 export function linkAt(line: string, offset: number) {
@@ -609,6 +710,34 @@ export function linkAt(line: string, offset: number) {
   }
 }
 /** Whether a run of `run` delimiter characters contains `delimiter` (** in ***, * in ***). */
+/**
+ * A selection on one line that starts in its list, quote or heading marker starts after it,
+ * so formatting never wraps the marker (~~- item~~ would no longer be a list item).
+ */
+function withoutLineMarker(text: string, span: Span): Span {
+  const { start, stop, line } = lineAt(text, span.start);
+  if (span.end > stop) return span;
+  const marker = listLine(line)?.length ?? /^#{1,6}[ \t]+/.exec(line)?.[0].length ?? 0;
+  const content = start + marker;
+  return span.start < content && span.end > content ? { start: content, end: span.end } : span;
+}
+const formatPatterns: Record<string, RegExp> = {
+  "~~": /~~(?=[^~\s])(?:[^~]|~(?!~))*?[^~\s]~~/g,
+  "**": /\*\*(?=[^*\s])(?:[^*]|\*(?!\*))*?[^*\s]\*\*/g,
+  "*": /(?<![*\\])\*(?=[^*\s])[^*]*?[^*\s\\]\*(?!\*)/g,
+  "`": /`[^`]+`/g,
+};
+/** The formatted text on the selection's line that contains the whole selection. */
+function enclosingFormat(text: string, span: Span, delimiter: string): Span | undefined {
+  const pattern = formatPatterns[delimiter];
+  const { start, stop, line } = lineAt(text, span.start);
+  if (!pattern || span.end > stop || fenced(text, start, line)) return;
+  for (const match of line.matchAll(pattern)) {
+    const from = start + match.index;
+    const to = from + match[0].length;
+    if (from <= span.start && span.end <= to) return { start: from, end: to };
+  }
+}
 function formatted(run: number, delimiter: string) {
   if (delimiter === "**") return run === 2 || run === 3;
   if (delimiter === "*") return run === 1 || run === 3;
@@ -620,9 +749,10 @@ function formatted(run: number, delimiter: string) {
  */
 export function wrapSelection(
   text: string,
-  span: Span,
+  selection: Span,
   delimiter: string,
 ): Span & { text: string } {
+  let span = selection;
   const mark = delimiter[0];
   const count = (from: number, step: number) => {
     let run = 0;
@@ -649,8 +779,27 @@ export function wrapSelection(
       start: span.start,
       end: span.end - 2 * d,
     };
+  span = withoutLineMarker(text, span);
+  // Inside formatted text, or a whole line that is: ~~a[b]c~~ → abc.
+  const around = enclosingFormat(text, span, delimiter);
+  if (around) {
+    const close = around.end - d;
+    const map = (at: number) =>
+      at - Math.min(Math.max(at - around.start, 0), d) - Math.min(Math.max(at - close, 0), d);
+    return {
+      text:
+        text.slice(0, around.start) + text.slice(around.start + d, close) + text.slice(around.end),
+      start: map(span.start),
+      end: map(span.end),
+    };
+  }
   return {
-    text: text.slice(0, span.start) + delimiter + selected + delimiter + text.slice(span.end),
+    text:
+      text.slice(0, span.start) +
+      delimiter +
+      text.slice(span.start, span.end) +
+      delimiter +
+      text.slice(span.end),
     start: span.start + d,
     end: span.end + d,
   };

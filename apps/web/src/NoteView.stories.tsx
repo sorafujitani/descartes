@@ -54,7 +54,7 @@ export const InteractiveChecklist: Story = {
     const canvas = within(canvasElement);
     const checkboxes = await canvas.findAllByRole("checkbox", { name: "チェックを切り替える" });
     await expect(checkboxes[0]).not.toBeChecked();
-    await userEvent.click(checkboxes[0]);
+    await userEvent.click(checkboxes[0]!);
     await waitFor(() =>
       expect(canvas.getAllByRole("checkbox", { name: "チェックを切り替える" })[0]).toBeChecked(),
     );
@@ -246,7 +246,7 @@ export const ImageUploads: Story = {
       "# 画像\n\n前の段落続けて入力\n\n後の段落",
       false,
     );
-    waiting[0].resolve(asset(1));
+    waiting[0]!.resolve(asset(1));
     await waitFor(() =>
       expect(view.state.sliceDoc()).toBe(
         `# 画像\n\n前の段落\n![画像](${asset(1)})\n続けて入力\n\n後の段落`,
@@ -264,10 +264,10 @@ export const ImageUploads: Story = {
     editor.dispatchEvent(transfer("drop", [big], end));
     await waitFor(() => expect(status()).not.toBeNull());
     await waitFor(() => expect(waiting).toHaveLength(2), { timeout: 10_000 });
-    await expect(waiting[1].file.size).toBeLessThan(big.size);
-    const bitmap = await createImageBitmap(waiting[1].file);
+    await expect(waiting[1]!.file.size).toBeLessThan(big.size);
+    const bitmap = await createImageBitmap(waiting[1]!.file);
     await expect([bitmap.width, bitmap.height]).toEqual([2560, 1280]);
-    waiting[1].resolve(asset(2));
+    waiting[1]!.resolve(asset(2));
     await waitFor(() =>
       expect(view.state.sliceDoc()).toBe(
         `# 画像\n\n前の段落\n![画像](${asset(1)})\n続けて入力\n\n後の段落\n![画像](${asset(2)})\n`,
@@ -279,7 +279,7 @@ export const ImageUploads: Story = {
     editor.dispatchEvent(transfer("paste", [await pngFile(8, 8)]));
     await waitFor(() => expect(waiting).toHaveLength(3));
     await expect(status()).not.toBeNull();
-    waiting[2].reject(new Error("failed"));
+    waiting[2]!.reject(new Error("failed"));
     await waitFor(() => expect(status()).toBeNull());
     await expect(view.state.sliceDoc()).toBe(before);
   },

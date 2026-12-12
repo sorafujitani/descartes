@@ -125,6 +125,7 @@ enum VimMode: String {
   /// The page has loaded and `window.descartes` exists.
   private(set) var ready = false
   private var shownRevision = -1
+  private var awaitingSnapshot = false
   private var shownOptions: [String: AnyHashable] = [:]
   private var focusRequest = 0
   /// Called with each message for tests.
@@ -187,6 +188,7 @@ enum VimMode: String {
     guard ready, let book else { return }
     if shownRevision != book.revision {
       shownRevision = book.revision
+      awaitingSnapshot = false
       // The page puts the caret below the title (after "# " in a new note).
       call("load", book.text, NSNull(), book.revision)
     }
@@ -239,12 +241,29 @@ enum VimMode: String {
       sync()
     case "change":
       // A queued message from the previous page or document must not edit the new note.
-      guard message.webView === webView, let book, body["revision"] as? Int == book.revision,
-        let markdown = body["markdown"] as? String
+      guard message.webView === webView, let book, body["revision"] as? Int == book.revision
       else { break }
-      book.text = markdown
+      if let markdown = body["markdown"] as? String {
+        awaitingSnapshot = false
+        book.text = markdown
+      } else if !awaitingSnapshot {
+        let previous = book.text as NSString
+        guard let from = body["from"] as? Int, let to = body["to"] as? Int,
+          let insert = body["insert"] as? String, body["length"] as? Int == previous.length,
+          from >= 0, from <= to, to <= previous.length
+        else {
+          awaitingSnapshot = true
+          call("snapshot")
+          break
+        }
+        book.text = previous.replacingCharacters(in: NSRange(location: from, length: to - from), with: insert)
+      } else { break }
       // Checking a box saves right away, like the web app.
       if body["persist"] as? Bool == true { book.autosave() }
+    case "vim-error":
+      book?.vimEnabled = false
+      book?.message = "Vimを読み込めませんでした。通常の編集に戻ります。"
+      sync()
     case "vim-mode":
       if let book, book.vimEnabled, let raw = body["mode"] as? String,
         let mode = VimMode(rawValue: raw), book.vimMode != mode

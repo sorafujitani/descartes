@@ -167,4 +167,18 @@ final class PickerTests: XCTestCase {
     XCTAssertEqual(editor.string, "")
     XCTAssertEqual(query, "")
   }
+
+  @MainActor func testPickerFilterPlacesPinnedNotesAheadOfUnpinnedMatches() {
+    let items = [
+      Summary(id: UUID(), title: "Alpha memo"),
+      Summary(id: UUID(), title: "Beta note"),
+      Summary(id: UUID(), title: "Zeta memo", pinned: true),
+    ]
+    XCTAssertEqual(
+      PickerSheet.filter(items, query: "").map(\.title),
+      ["Zeta memo", "Alpha memo", "Beta note"])
+    XCTAssertEqual(
+      PickerSheet.filter(items, query: "memo").map(\.title),
+      ["Zeta memo", "Alpha memo"])
+  }
 }

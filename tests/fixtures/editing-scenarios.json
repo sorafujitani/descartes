@@ -1,5 +1,5 @@
 {
-  "about": "Editing scenarios typed into the real CodeMirror editor (apps/web/src/EditingScenarios.stories.tsx) in Chromium and in WebKit, the engine of the Mac app's WKWebView editor. `caret` is an index or {\"after\": text}; `select` selects the first occurrence of a text. `keys` is typed character by character; {return} {tab} {backtab} {backspace} {left} {right} {up} {down} {home} {end} {cmd-return} {alt-up} {alt-down} {cmd-b} {cmd-i} {cmd-l} {cmd-shift-x} {cmd-backspace} {shift-return} {delete} {undo} are keys and {paste:TEXT} pastes TEXT. `expect` is the Markdown and `caretAfter` the text just before the final caret.",
+  "about": "Editing scenarios typed into the real CodeMirror editor (apps/web/src/EditingScenarios.stories.tsx) in Chromium and in WebKit, the engine of the Mac app's WKWebView editor. `caret` is an index or {\"after\": text}; `select` selects the first occurrence of a text. `keys` is typed character by character; {return} {tab} {backtab} {backspace} {left} {right} {up} {down} {home} {end} {shift-home} {cmd-return} {alt-up} {alt-down} {cmd-b} {cmd-i} {cmd-l} {cmd-shift-x} {cmd-backspace} {shift-return} {delete} {undo} are keys and {paste:TEXT} pastes TEXT. `expect` is the Markdown and `caretAfter` the text just before the final caret.",
   "scenarios": [
     {
       "name": "type a whole code block, closing fence included",
@@ -61,6 +61,12 @@
       "expect": "# T\n> 1. 本文"
     },
     {
+      "name": "start a dash list immediately after body text",
+      "doc": "# T\n\n事前タスク",
+      "keys": "{return}- ",
+      "expect": "# T\n\n事前タスク\n- "
+    },
+    {
       "name": "numbered lists continue and end",
       "doc": "# T\n",
       "keys": "1. 一{return}二{return}{return}後",
@@ -111,6 +117,20 @@
       "keys": "{home}{backspace}",
       "expect": "# T\n- [ ] 牛乳\n卵",
       "caretAfter": "牛乳\n"
+    },
+    {
+      "name": "shift-home selects up to the bullet, not the marker",
+      "doc": "# T\n- 自衛官の試験\n- いきなり採用",
+      "keys": "{shift-home}{backspace}",
+      "expect": "# T\n- 自衛官の試験\n- ",
+      "caretAfter": "試験\n- "
+    },
+    {
+      "name": "shift-home on a nested item selects up to its bullet",
+      "doc": "# T\n- 自分\n  - もっと多くの人",
+      "keys": "{shift-home}{backspace}",
+      "expect": "# T\n- 自分\n  - ",
+      "caretAfter": "自分\n  - "
     },
     {
       "name": "backspace after a bullet removes the bullet",
@@ -330,6 +350,23 @@
       "select": "斜体",
       "keys": "{cmd-i}",
       "expect": "# T\n*斜体*"
+    },
+    {
+      "name": "command-shift-x on a struck item, marker selected too, removes the strikethrough",
+      "doc": "# T\n- [ ] ~~消す~~",
+      "select": "- [ ] ~~消す~~",
+      "keys": "{cmd-shift-x}",
+      "expect": "# T\n- [ ] 消す"
+    },
+    {
+      "name": "command-shift-x with the caret in struck text removes the strikethrough",
+      "doc": "# T\n- ~~消す~~",
+      "caret": {
+        "after": "~~消"
+      },
+      "keys": "{cmd-shift-x}",
+      "expect": "# T\n- 消す",
+      "caretAfter": "- 消"
     },
     {
       "name": "command-shift-x makes strikethrough",

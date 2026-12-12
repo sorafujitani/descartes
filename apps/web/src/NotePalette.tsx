@@ -11,6 +11,7 @@ import {
 import {
   messageOf,
   normalizeSearch,
+  rankResults,
   searchTerms,
   type client,
   type SearchResult,
@@ -73,7 +74,26 @@ const PaletteRow = memo(function PaletteRow({
         onMouseMove={() => onHover(index)}
         onClick={() => onChoose(doc.id)}
       >
-        <span className="palette-title">{doc.title || "無題"}</span>
+        <span className="palette-row-head">
+          {doc.pinned && (
+            <svg
+              className="palette-pin"
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+            >
+              <path
+                d="M6 2.5h4l.5 4 2 2v1H8.75V13.5L8 14.5l-.75-1V9.5H3.5v-1l2-2 .5-4Z"
+                fill="currentColor"
+                stroke="currentColor"
+                strokeWidth="1"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+          <span className="palette-title">{doc.title || "無題"}</span>
+        </span>
         {doc.snippet && <small className="search-snippet">{doc.snippet}</small>}
       </button>
     </li>
@@ -82,7 +102,7 @@ const PaletteRow = memo(function PaletteRow({
 type Props = {
   api: ReturnType<typeof client>;
   docs: Summary[];
-  currentId?: string;
+  currentId?: string | undefined;
   open: boolean;
   error: string;
   loading: boolean;
@@ -155,23 +175,41 @@ export const NotePalette = memo(function NotePalette({
     () => docs.map((doc) => ({ doc, text: normalizeSearch(doc.title) })),
     [docs],
   );
+  const pinnedIds = useMemo(
+    () => new Set(docs.filter((doc) => doc.pinned).map((doc) => doc.id)),
+    [docs],
+  );
   const sections = useMemo((): { label: string; rows: Row[] }[] => {
     // A closed switcher keeps no rows, so list updates and typing in the note stay cheap.
     if (!open) return [];
-    if (fullText && deferred.trim()) return [{ label: "", rows: matches }];
+    if (fullText && deferred.trim()) {
+      const ranked = rankResults(
+        matches.map((item) => {
+          const isPinned = item.pinned || pinnedIds.has(item.id);
+          return isPinned ? { ...item, pinned: true } : item;
+        }),
+      );
+      return [{ label: "", rows: ranked }];
+    }
     const terms = searchTerms(deferred);
     const found = indexed
       .filter(({ text }) => terms.every((term) => text.includes(term)))
       .map(({ doc }) => doc);
     const byId = new Map(found.map((doc) => [doc.id, doc]));
-    const recents = recent.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
-    const rest = found.filter((doc) => !recents.includes(doc));
-    if (terms.length) return [{ label: "", rows: [...recents, ...rest] }];
+    const pinned = found.filter((doc) => doc.pinned);
+    const pinnedSet = new Set(pinned.map((doc) => doc.id));
+    const recents = recent.flatMap((id) =>
+      !pinnedSet.has(id) && byId.has(id) ? [byId.get(id)!] : [],
+    );
+    const recentSet = new Set(recents.map((doc) => doc.id));
+    const rest = found.filter((doc) => !pinnedSet.has(doc.id) && !recentSet.has(doc.id));
+    if (terms.length) return [{ label: "", rows: [...pinned, ...recents, ...rest] }];
     return [
+      { label: "ピン留め", rows: pinned },
       { label: "最近", rows: recents },
       { label: "すべてのノート", rows: rest },
     ].filter((section) => section.rows.length);
-  }, [open, indexed, deferred, fullText, matches, recent]);
+  }, [open, indexed, pinnedIds, deferred, fullText, matches, recent]);
   const rows = useMemo(() => sections.flatMap((section) => section.rows), [sections]);
   /** No title matches the query: offer full-text search in place of an empty list. */
   const offerFullText = open && !fullText && Boolean(deferred.trim()) && !rows.length;

@@ -142,7 +142,7 @@ test("titles rank ahead of body hits and snippets are bounded", () => {
         ["1", 1],
       ],
     );
-    assert.equal(results[1].snippet.length, 200);
+    assert.equal(results[1]?.snippet.length, 200);
     assert.equal(search(index, entries, "x ".repeat(100)).length, 1);
   } finally {
     storage.close();
@@ -345,6 +345,33 @@ test("a changed schema version rebuilds the derived tables", () => {
     assert.equal(rebuilt.fts, true);
     rebuilt.put([{ sha: sha(1), markdown: "# A\nneedle" }]);
     assert.deepEqual(ids(search(rebuilt, [{ id: "a", sha: sha(1) }], "needle")), ["a"]);
+  } finally {
+    storage.close();
+  }
+});
+
+test("pinned notes rank ahead of unpinned title hits and survive the 50-result limit", () => {
+  const storage = new SqliteStorage();
+  try {
+    const index = new SearchIndex(storage);
+    const entries: IndexEntry[] = Array.from({ length: 60 }, (_, n) => ({
+      id: uuid(n),
+      sha: sha(n + 1),
+    }));
+    index.put(
+      entries.map((entry, n) => ({
+        sha: entry.sha,
+        // Note 59 only matches in the body and sorts last alphabetically.
+        markdown:
+          n === 59 ? "# Zzz\nneedle in body" : `# A${String(n).padStart(2, "0")} needle\nbody ${n}`,
+      })),
+    );
+    const pinnedId = entries[59]!.id;
+    const found = index.search(entries, searchTerms("needle"), [pinnedId]);
+    assert.equal(found.length, 50);
+    assert.equal(found[0]?.id, pinnedId);
+    assert.equal(found[0]?.pinned, true);
+    assert.equal(found[1]?.pinned, undefined);
   } finally {
     storage.close();
   }

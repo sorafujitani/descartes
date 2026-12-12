@@ -10,7 +10,8 @@ Descartes is a personal Markdown notebook for the web, mobile, and macOS. It sav
 - Edit Markdown with live formatting for lists, tasks, code, and images.
 - In the web app, paste or drop PNG, JPEG, or WebP images into a note, or use the image button. Each image is inserted at the caret while you keep typing. Large images are scaled down before upload.
 - Notes save automatically. Use **⌘P** to find a note and **⌘K** to see all shortcuts. In the note finder, press **Tab** to also search note text.
-- Recently opened notes open instantly from a copy kept in the browser, then update from the server.
+- Recent notes open from a bounded local cache in the browser and Mac app, then refresh from the server.
+- Both clients keep unconfirmed edits locally and offer recovery after an interruption. The browser uses site storage; the Mac stores owner-only files under Application Support, separated by API origin. Recovery is best effort, not a backup: very recent edits, oversized drafts, unavailable storage and clearing app data can prevent recovery. Use only on a trusted device.
 - Install the web app on your phone from the browser menu. On iOS, use **Add to Home Screen**. The app needs a network connection.
 
 ## Quick start
@@ -33,6 +34,10 @@ pnpm build:macos
 ```
 
 Copy `apps/macos/dist/Descartes.app` to `~/Applications` and open it. The build is signed for local use only and is not notarized.
+
+To pin or unpin an open note across the web and Mac apps, click the pin button, choose **File → ノートをピン留め**, or press **⌘⌥P**. Pinned notes appear at the top of the note switcher and search results.
+
+To delete an open note, click the trash button to the right of **+**, choose **File → ノートを削除…**, or press **⌘⇧D**. The confirmation shows the note's title. Only **削除** deletes it.
 
 Choose **View → Vimキーバインド** to enable Vim keys in the note editor. The setting is off by default and is remembered across launches. Notes open in Normal mode; press `i` to type, `Esc` to return to Normal, and `v`, `V`, or `Ctrl-V` to select text. Use `/` to search and `:w` or **⌘S** to save. Commands operate on the underlying Markdown; use the `Markdown記号を表示` button to see the source when needed. The web app and the note picker keep their usual keys.
 
@@ -92,14 +97,15 @@ Use the notebook URL without a path. Run `chmod 600 ~/.config/descartes/desktop-
 | [`apps/macos`](apps/macos)           | Native macOS app                             |
 | [`packages/shared`](packages/shared) | Data types, API client, and editing commands |
 
-| Command                | Purpose                             |
-| ---------------------- | ----------------------------------- |
-| `pnpm check`           | Check types, formatting, and lint   |
-| `pnpm test`            | Run unit and integration tests      |
-| `pnpm storybook`       | Explore the UI with sample data     |
-| `pnpm test:storybook`  | Test the UI in Chromium and WebKit  |
-| `pnpm test:production` | Test the production build locally   |
-| `pnpm test:macos`      | Run Swift and embedded editor tests |
+| Command                | Purpose                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------- |
+| `pnpm check`           | Check types, formatting, and lint                                                |
+| `pnpm test`            | Run unit and integration tests                                                   |
+| `pnpm storybook`       | Explore the UI with sample data                                                  |
+| `pnpm test:storybook`  | Test the UI in Chromium and WebKit                                               |
+| `pnpm test:production` | Test the production build locally                                                |
+| `pnpm test:macos`      | Run Swift and embedded editor tests                                              |
+| `pnpm bench:editor`    | Time embedded editor readiness, editing, cache hits and local filtering on macOS |
 
 To inspect routes or send a request to the in-memory demo without starting a server, run from the repository root:
 

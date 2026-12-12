@@ -13,6 +13,6 @@ export default defineConfig({
   build: {
     outDir: "dist-editor",
     emptyOutDir: true,
-    rollupOptions: { input: "editor.html" },
+    rolldownOptions: { input: "editor.html" },
   },
 });

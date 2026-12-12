@@ -27,8 +27,10 @@ export async function mapConcurrent<T, R>(
   async function work() {
     while (next < items.length && failure === undefined) {
       const index = next++;
+      const item = items[index];
+      if (item === undefined) break;
       try {
-        results[index] = await fn(items[index]);
+        results[index] = await fn(item);
       } catch (error) {
         failure = error;
       }

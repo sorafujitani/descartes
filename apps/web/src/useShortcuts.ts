@@ -23,6 +23,8 @@ export function useShortcuts({
   text,
   save,
   switchTo,
+  togglePin,
+  deleteNote,
   area,
   finder,
   help,
@@ -38,6 +40,8 @@ export function useShortcuts({
   text: string;
   save: () => Promise<void>;
   switchTo: (id?: string) => void;
+  togglePin: () => void;
+  deleteNote: () => void;
   area: RefObject<NoteViewHandle | null>;
   finder: RefObject<HTMLInputElement | null>;
   help: RefObject<HTMLDialogElement | null>;
@@ -48,8 +52,8 @@ export function useShortcuts({
   setFinding: Dispatch<SetStateAction<boolean>>;
   setZoom: Dispatch<SetStateAction<number>>;
 }) {
-  const latest = useRef({ busy, query, text, save, switchTo });
-  latest.current = { busy, query, text, save, switchTo };
+  const latest = useRef({ busy, query, text, save, switchTo, togglePin, deleteNote });
+  latest.current = { busy, query, text, save, switchTo, togglePin, deleteNote };
   useEffect(() => {
     const range = pending.current;
     if (!range || !area.current) return;
@@ -82,7 +86,7 @@ export function useShortcuts({
     }
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented) return;
-      const { busy, text, save, switchTo } = latest.current;
+      const { busy, text, save, switchTo, togglePin, deleteNote } = latest.current;
       const action = actionFor(event);
       if (!action || busy || event.isComposing) return;
       const target = event.target;
@@ -91,6 +95,16 @@ export function useShortcuts({
       if (target instanceof Element && target.closest("dialog")) return;
       if (target instanceof Element && target.closest(".note") && !event.metaKey && !event.ctrlKey)
         return;
+      if (action === "pin-note") {
+        event.preventDefault();
+        if (!event.repeat) togglePin();
+        return;
+      }
+      if (action === "delete-note") {
+        event.preventDefault();
+        if (!event.repeat) deleteNote();
+        return;
+      }
       if (typingFind && action === "continue") {
         event.preventDefault();
         find(true);

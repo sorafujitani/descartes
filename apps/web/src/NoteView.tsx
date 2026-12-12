@@ -10,7 +10,8 @@ import { linkAt, todoShortcut, wrapOnType } from "@descartes/shared";
 import { EditorView, drawSelection, keymap } from "@codemirror/view";
 import { defaultKeymap, history, isolateHistory, historyKeymap } from "@codemirror/commands";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { syntaxHighlighting } from "@codemirror/language";
+import { Language, syntaxHighlighting } from "@codemirror/language";
+import type { MarkdownParser } from "@lezer/markdown";
 import {
   applyEdit,
   noteKeymap,
@@ -43,12 +44,37 @@ export type NoteViewHandle = {
 const externalChange = Annotation.define<boolean>();
 const noKeyboardExtension: Extension = [];
 
+// Extend the bare GFM language without pulling in the HTML, CSS and JavaScript parsers.
+const noteLanguage = new Language(
+  markdownLanguage.data,
+  (markdownLanguage.parser as MarkdownParser).configure({
+    parseBlock: [
+      {
+        // A single dash starts an empty list item, not an underline for the preceding paragraph.
+        // Longer underlines still work as Setext headings.
+        name: "EmptyDashList",
+        endLeaf: (_context, line) => /^-[ \t]*$/.test(line.text.slice(line.pos)),
+      },
+    ],
+  }),
+  [],
+  markdownLanguage.name,
+);
+
 /** One document, one selection/undo history. Markdown is never split into form fields or reserialized. */
 export const NoteView = forwardRef<
   NoteViewHandle,
   {
     markdown: string;
     onChange: (next: string, persist?: boolean) => void;
+    /** Single-range edits for the native mirror, in the original UTF-16 coordinates. */
+    onPatch?: (edit: {
+      from: number;
+      to: number;
+      insert: string;
+      length: number;
+      persist: boolean;
+    }) => void;
     focusAt?: number | null;
     readOnly?: boolean;
     /** Show the raw Markdown: no hidden marks, widgets or typing shortcuts (Mac source mode). */
@@ -69,6 +95,7 @@ export const NoteView = forwardRef<
   {
     markdown: source,
     onChange,
+    onPatch,
     focusAt,
     readOnly = false,
     raw = false,
@@ -88,6 +115,8 @@ export const NoteView = forwardRef<
   rawRef.current = raw;
   const change = useRef(onChange);
   change.current = onChange;
+  const patch = useRef(onPatch);
+  patch.current = onPatch;
   const uploadRef = useRef(uploadImage);
   uploadRef.current = uploadImage;
   const uploadingRef = useRef(onUploading);
@@ -202,10 +231,7 @@ export const NoteView = forwardRef<
           access.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
           keyboard.current.of(keyboardExtension),
           noteKeymap,
-          // The bare GFM language, not markdown(): that always bundles HTML, CSS and JavaScript
-          // parsers (about a fifth of the app) for inline HTML, which this editor never styles.
-          // Its keymap, HTML completion and URL paste are replaced by our own commands anyway.
-          markdownLanguage,
+          noteLanguage,
           keymap.of([...historyKeymap, ...defaultKeymap]),
           syntaxHighlighting(proseHighlight),
           live.current.of(raw ? [] : liveExtensions),
@@ -328,11 +354,29 @@ export const NoteView = forwardRef<
               update.docChanged &&
               !update.transactions.some((transaction) => transaction.annotation(externalChange))
             ) {
+              const persist = update.transactions.some((tr) => tr.annotation(persistTask));
+              const before = update.startState.doc;
+              // Large notes cross the WebKit bridge as a splice, not a copy of the whole note.
+              // Use a snapshot for disjoint Vim edits and non-normalized line separators.
+              if (patch.current && before.length >= 4096 && update.state.lineBreak === "\n") {
+                let count = 0,
+                  from = 0,
+                  to = 0,
+                  insert = "";
+                update.changes.iterChanges((start, end, _a, _b, added) => {
+                  if (++count === 1) {
+                    from = start;
+                    to = end;
+                    insert = added.toString();
+                  }
+                });
+                if (count === 1 && !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(insert)) {
+                  patch.current({ from, to, insert, length: before.length, persist });
+                  return;
+                }
+              }
               synced.current = update.state.sliceDoc();
-              change.current(
-                synced.current,
-                update.transactions.some((transaction) => transaction.annotation(persistTask)),
-              );
+              change.current(synced.current, persist);
             }
           }),
         ],

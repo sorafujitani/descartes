@@ -195,12 +195,12 @@ test("SHA reconciliation handles renames, deleted files and external edits witho
     f.docs.delete(idOf(1));
     f.advance();
     assert.equal((await apiFor(store).search("needle")).items.length, 0);
-    assert.equal((await apiFor(store).search("new content")).items[0].title, "Renamed");
+    assert.equal((await apiFor(store).search("new content")).items[0]?.title, "Renamed");
     assert.equal(f.counts.blobs, 3); // Only the changed SHA is fetched, not the deleted/unchanged versions.
     const read = await store.get(idOf(0));
     const saved = await store.save(read.id, "# Saved\nimmediate index", read.sha);
     // The save indexed its body locally: an evicted object finds it without blob reads.
-    assert.equal((await apiFor(f.fresh()).search("immediate")).items[0].id, saved.id);
+    assert.equal((await apiFor(f.fresh()).search("immediate")).items[0]?.id, saved.id);
     assert.equal(f.counts.blobs, 3);
   }));
 
@@ -280,7 +280,7 @@ test("the first search on an empty index pages through hydration within the subr
     assert.equal(f.counts.blobs, 1200);
     assert.equal(f.counts.graphql, 12);
     // Later searches are local.
-    assert.equal((await store.search("検索 1199")).items[0].title, "Note 1199");
+    assert.equal((await store.search("検索 1199")).items[0]?.title, "Note 1199");
     assert.equal(f.counts.graphql, 12);
   }));
 
@@ -293,7 +293,7 @@ test("indexing an old SHA after a newer save cannot replace the current indexed 
     // A slow reader indexes the old version after the newer write completed.
     new SearchIndex(storage).put([{ sha: original.sha, markdown: original.markdown }]);
     const result = await apiFor(f.fresh()).search("current-term");
-    assert.equal(result.items[0].title, updated.title);
+    assert.equal(result.items[0]?.title, updated.title);
     assert.equal((await apiFor(f.fresh()).search("needle")).items.length, 0);
   }));
 
@@ -355,7 +355,7 @@ test("cron warming fills a cold index by whole GraphQL pages within the subreque
     assert.equal((await f.fresh().warm()).indexed, 1);
     assert.equal(f.counts.blobs, blobs + 1);
     assert.equal(blobRows(storage), 1200);
-    assert.equal((await apiFor(f.fresh()).search("fresh")).items[0].title, "Edited");
+    assert.equal((await apiFor(f.fresh()).search("fresh")).items[0]?.title, "Edited");
   }));
 
 test("an oversized document is indexed by title only and does not stall warming", () =>
@@ -380,7 +380,7 @@ test("an oversized document is indexed by title only and does not stall warming"
       assert.equal((await f.fresh().warm()).unchanged, true);
       // Its title is listed without reading it again; its body is read from GitHub when opened.
       const blobs = f.counts.blobs;
-      assert.equal((await f.fresh().list(0)).items[1].title, "Huge secret");
+      assert.equal((await f.fresh().list(0)).items[1]?.title, "Huge secret");
       assert.equal(f.counts.blobs, blobs);
       assert.equal((await f.fresh().get(idOf(1))).markdown.length, 2_200_014);
       // Only counts were logged.
