@@ -17,10 +17,32 @@ import SwiftUI
   /// Fetches the title list; `nil` means the list with the given ETag is still current.
   typealias Lister = (_ etag: String?) async throws -> TitleList?
 
-  @Published var text = "# " {
-    didSet { if text != oldValue { scheduleAutosave() } }
+  // WebKit owns the editing surface. Publish only changes to the surrounding window,
+  // not a full SwiftUI update and Unicode character count for every keystroke.
+  var text = "# " {
+    didSet {
+      guard text != oldValue else { return }
+      let nextTitle = Self.title(of: text)
+      if nextTitle != title { title = nextTitle }
+      updateDirty()
+      scheduleAutosave()
+      countTask?.cancel()
+      let snapshot = text
+      countTask = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+        let count = await Task.detached(priority: .utility) { snapshot.count }.value
+        guard !Task.isCancelled, self?.characterCount != count else { return }
+        self?.characterCount = count
+      }
+    }
   }
-  @Published private(set) var base: Document?
+  @Published private(set) var characterCount = 2
+  @Published private(set) var title = ""
+  @Published private(set) var dirty = false
+  @Published private(set) var base: Document? {
+    didSet { updateDirty() }
+  }
+  private var countTask: Task<Void, Never>?
   @Published private(set) var revision = 0
   @Published var zoom = min(
     20, max(5, UserDefaults.standard.object(forKey: "noteZoomTenths") as? Int ?? 10))
@@ -41,6 +63,13 @@ import SwiftUI
   @Published private(set) var paused = false
   @Published var picking = false
   @Published var message = ""
+  var status: String {
+    if !message.isEmpty && message != "保存しました" { return message }
+    if paused { return "自動保存を停止中 · 内容を控えて開き直すか ⌘S で再試行" }
+    if saving { return "保存中…" }
+    if dirty { return title.isEmpty ? "タイトルを入力すると保存できます" : "未保存" }
+    return message
+  }
   @Published var query = ""
   @Published var items: [Summary] = []
   /// A background title refresh; unlike `busy`, it never blocks opening a listed note.
@@ -77,12 +106,16 @@ import SwiftUI
       listETag = cached.etag
     }
   }
-  var dirty: Bool { text != (base?.markdown ?? "# ") }
+  private func updateDirty() {
+    let changed = text != (base?.markdown ?? "# ")
+    if changed != dirty { dirty = changed }
+  }
+  // Undo can return to the old base while a newer snapshot is on its way to the server.
+  private var needsSave: Bool { dirty || (inFlight != nil && text != inFlight) }
   static func title(of text: String) -> String {
     let first = text.prefix(while: { !$0.isNewline })
     return first.hasPrefix("# ") ? first.dropFirst(2).trimmingCharacters(in: .whitespaces) : ""
   }
-  var title: String { Self.title(of: text) }
   private var lastKey: String { demo ? "last-demo-document" : "last-document" }
   func confirmDiscard() -> Bool {
     let alert = NSAlert()
@@ -186,7 +219,7 @@ import SwiftUI
       message = "1行目に「# タイトル」を入力してください。"
       return
     }
-    guard dirty, !busy else { return }
+    guard needsSave, !busy else { return }
     paused = false
     Task {
       if await flush() { message = dirty ? "保存しました。続きの変更は未保存です" : "保存しました" }
@@ -195,12 +228,12 @@ import SwiftUI
   /// Saves quietly when allowed: untitled drafts and paused (conflicting) notes are left alone.
   func autosave() {
     dirtySince = nil
-    guard !paused, !busy, dirty, !title.isEmpty else { return }
+    guard !paused, !busy, needsSave, !title.isEmpty else { return }
     Task { await flush() }
   }
   private func scheduleAutosave(after delay: Duration? = nil) {
     autosaveTimer?.cancel()
-    guard dirty else {
+    guard needsSave else {
       dirtySince = nil
       return
     }

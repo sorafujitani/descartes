@@ -53,9 +53,17 @@ function lineAt(text: string, caret: number) {
   const stop = end < 0 ? text.length : end;
   return { start, stop, line: text.slice(start, stop) };
 }
-function fenced(text: string, start: number, line: string) {
+/** Only delimiter lines can change the fence state. Don't split a long note on every Return. */
+function fenceBefore(text: string, start: number) {
   const fence = new Fence();
-  for (const previous of text.slice(0, start).split("\n")) fence.consumes(previous);
+  const prefix = text.slice(0, start);
+  if (!prefix.includes("```") && !prefix.includes("~~~")) return fence;
+  for (const match of prefix.matchAll(/(?:^|\n)[ \t]*((?:`{3,}|~{3,})[^\n]*)/g))
+    fence.consumes(match[1]);
+  return fence;
+}
+function fenced(text: string, start: number, line: string) {
+  const fence = fenceBefore(text, start);
   return fence.consumes(line);
 }
 /**
@@ -111,10 +119,9 @@ function replace(
 export function closeFence(text: string, caret: number) {
   const { start, stop, line: full } = lineAt(text, caret);
   const line = full.endsWith("\r") ? full.slice(0, -1) : full;
-  if (caret !== start + line.length) return;
+  if (caret !== start + line.length || !/^[ \t]*(?:`{3,}|~{3,})/.test(line)) return;
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
-  const fence = new Fence();
-  for (const previous of text.slice(0, start).split("\n")) fence.consumes(previous);
+  const fence = fenceBefore(text, start);
   const inside = Boolean(fence.delimiter);
   if (!fence.consumes(line)) return;
   if (inside) {
@@ -178,6 +185,7 @@ export function continueList(text: string, caret: number) {
     return replace(text, start, start + item.length, keep, start + keep.length);
   }
   const next = replace(text, caret, caret, "\n" + item.next, caret + 1 + item.next.length);
+  if (item.quote || !item.marker || !/^\d/.test(item.marker)) return next;
   return { ...next, text: renumberAfter(next.text, next.start) };
 }
 const orderedItem = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/;
@@ -279,9 +287,8 @@ export function deleteToMarker(text: string, caret: number) {
 /** Return inside a fenced code block keeps the current line's indentation. */
 export function codeIndent(text: string, caret: number) {
   const { start, line } = lineAt(text, caret);
-  if (!fenced(text, start, line) || /^[ \t]*(`{3,}|~{3,})/.test(line)) return;
   const indent = /^[ \t]*/.exec(line.slice(0, caret - start))![0];
-  if (!indent) return;
+  if (!indent || /^[ \t]*(`{3,}|~{3,})/.test(line) || !fenced(text, start, line)) return;
   return replace(text, caret, caret, "\n" + indent, caret + 1 + indent.length);
 }
 /**
@@ -313,7 +320,8 @@ export function indentItem(text: string, caret: number, outdent: boolean) {
     insert,
     Math.max(at, caret + insert.length - remove),
   );
-  if (!/^\d/.test(item.marker)) return moved;
+  // A quoted list has its own numbering; never renumber adjacent unquoted items.
+  if (item.quote || !/^\d/.test(item.marker)) return moved;
   // Ordered items: the item's new list and the list it left are renumbered; a new nested list
   // starts at 1.
   const lines = moved.text.split("\n");

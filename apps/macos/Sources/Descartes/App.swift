@@ -53,14 +53,9 @@ struct NoteWindow: View {
       Editor(book: book).frame(
         maxWidth: .infinity, maxHeight: .infinity)
       HStack {
-        // Only problems are shown (a failed save, a conflict); saving and loading are silent.
-        Text(
-          !book.message.isEmpty
-            ? book.message
-            : book.paused ? "自動保存を停止中 · 内容を控えて開き直すか ⌘S で再試行" : ""
-        )
-        .lineLimit(2).help(book.message).frame(maxWidth: .infinity, alignment: .leading)
-        Text("\(book.text.count) characters").monospacedDigit().foregroundStyle(.secondary)
+        Text(book.status)
+          .lineLimit(2).help(book.status).frame(maxWidth: .infinity, alignment: .leading)
+        Text("\(book.characterCount) 文字").monospacedDigit().foregroundStyle(.secondary)
         HStack(spacing: 8) {
           Spacer()
           if book.vimEnabled && !book.busy {

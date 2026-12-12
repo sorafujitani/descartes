@@ -105,6 +105,14 @@ final class EditorBridgeTests: XCTestCase {
     XCTAssertEqual(background as? String, "rgba(0, 0, 0, 0)")
   }
 
+  @MainActor func testShortDelimiterAtEndOfCodeIsStillVisible() async throws {
+    let editor = try await EditorHarness("# T\n\n~~~~\ncode\n~~~")
+    let content = try await editor.js("document.querySelector('.cm-content').textContent")
+    XCTAssertTrue((content as? String)?.hasSuffix("~~~") == true)
+    let hidden = try await editor.count(".cm-fence-hidden")
+    XCTAssertEqual(hidden, 1)
+  }
+
   @MainActor func testAnOpenedNoteStartsWithTheCaretBelowItsTitle() async throws {
     try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
     let editor = try await EditorHarness("# daily\n\ntask")
@@ -112,6 +120,41 @@ final class EditorBridgeTests: XCTestCase {
     _ = try await editor.js(
       "window.descartes.focus(); document.execCommand('insertText', false, 'メモ')")
     try await editor.until("typed below the title") { editor.book.text == "# daily\nメモ\ntask" }
+  }
+
+  @MainActor func testCRLFTitleAndListUseDocumentOffsets() async throws {
+    let editor = try await EditorHarness("# 日誌\r\n本文")
+    _ = try await editor.js(
+      "window.descartes.focus(); document.execCommand('insertText', false, '朝')")
+    try await editor.until("before first body character") {
+      editor.book.text == "# 日誌\r\n朝本文"
+    }
+    let list = "# 日誌\r\n- 買い物"
+    _ = try await editor.js("window.descartes.load(\(String(reflecting: list)), \(list.utf16.count))")
+    try await editor.until("list loaded") { try await editor.js("window.descartes.text()") as? String == list }
+    try await editor.press("Enter", keyCode: 13)
+    try await editor.until("continue with CRLF") { editor.book.text == list + "\r\n- " }
+  }
+
+  @MainActor func testLateChangeCannotOverwriteAnotherNote() async throws {
+    let editor = try await EditorHarness("# first")
+    let old = editor.book.revision
+    editor.book.new()
+    try await editor.until("new note mounted") {
+      try await editor.js("window.descartes.text()") as? String == "# "
+    }
+    XCTAssertNotEqual(editor.book.revision, old)
+    var received = false
+    editor.book.editor.observe = { if $0 == "change" { received = true } }
+    _ = try await editor.js("""
+      window.webkit.messageHandlers.descartes.postMessage({
+        type: 'change', revision: \(old), markdown: '# stale', persist: true
+      }); true
+      """)
+    try await editor.until("late edit delivered") { received }
+    XCTAssertEqual(editor.book.text, "# ")
+    try await editor.type("second", at: 2)
+    try await editor.until("current edit delivered") { editor.book.text == "# second" }
   }
 
   @MainActor func testANoteOpenedWhileBusyGetsTheCaretOnceEditable() async throws {

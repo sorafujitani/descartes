@@ -20,14 +20,14 @@ type Message =
   | { type: "ready" }
   | { type: "save" }
   | { type: "vim-mode"; mode: string }
-  | { type: "change"; markdown: string; persist: boolean }
+  | { type: "change"; revision: number; markdown: string; persist: boolean }
   | { type: "found"; found: boolean };
 export type EditorBridge = {
   /**
    * Shows another note (or a reloaded one): a fresh editor with its own undo history. Without
    * `caret`, the caret starts on the line below the title.
    */
-  load(markdown: string, caret?: number): void;
+  load(markdown: string, caret?: number | null, revision?: number): void;
   configure(options: {
     readOnly?: boolean;
     raw?: boolean;
@@ -104,7 +104,7 @@ const vimKeyboard = [
 ];
 
 function EditorApp() {
-  const [note, setNote] = useState({ markdown: "# ", key: 0, caret: 2 });
+  const [note, setNote] = useState({ markdown: "# ", key: 0, caret: 2, revision: -1 });
   const [options, setOptions] = useState({ readOnly: false, raw: false, vimEnabled: false });
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
@@ -130,9 +130,11 @@ function EditorApp() {
   findRef.current = find;
   useEffect(() => {
     window.descartes = {
-      load(markdown, caret) {
+      load(markdown, caret, revision) {
+        setMissing(false);
         setNote((current) => ({
           markdown,
+          revision: revision ?? current.revision,
           key: current.key + 1,
           caret: caret ?? caretBelowTitle(markdown),
         }));
@@ -167,7 +169,10 @@ function EditorApp() {
             aria-label="本文内を検索"
             placeholder="本文内を検索"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setMissing(false);
+            }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;
               if (event.key === "Enter") {
@@ -193,7 +198,9 @@ function EditorApp() {
           raw={options.raw}
           keyboardExtension={options.vimEnabled && !options.readOnly ? vimKeyboard : undefined}
           assetUrl={(name) => "asset/" + name}
-          onChange={(markdown, persist) => post({ type: "change", markdown, persist: !!persist })}
+          onChange={(markdown, persist) =>
+            post({ type: "change", revision: note.revision, markdown, persist: !!persist })
+          }
         />
       </div>
     </>

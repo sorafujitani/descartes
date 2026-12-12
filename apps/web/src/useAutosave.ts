@@ -73,7 +73,10 @@ export function useAutosave({
   const abandoned = useRef<Promise<void>>(undefined);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const dirtySince = useRef<number | null>(null);
-  const unsaved = () => latestText.current !== (currentRef.current?.markdown ?? blank);
+  // Undo may match the old base, but a pending request will replace that base.
+  const unsaved = () =>
+    latestText.current !== (currentRef.current?.markdown ?? blank) ||
+    (writing.current !== null && latestText.current !== writing.current.draft);
   function schedule(delay: number) {
     clearTimeout(timer.current);
     timer.current = setTimeout(() => autosaveRef.current(), delay);
@@ -202,8 +205,9 @@ export function useAutosave({
   }
   useEffect(() => {
     // Registered only when needed: a beforeunload listener can keep the page out of the back/forward cache.
-    if (!dirty && !uploading) return;
+    if (!dirty && !uploading && !writing.current) return;
     const warn = (e: BeforeUnloadEvent) => {
+      if (!uploading && !unsaved()) return;
       // Start saving immediately, but still warn: the save is not confirmed until it is acknowledged,
       // and an image being uploaded is not in the text yet.
       autosaveRef.current(true);

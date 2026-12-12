@@ -366,6 +366,31 @@ test("typing autosaves once after a pause, coalescing every keystroke into one c
   assert.equal(writes.length, 1, "a saved note is not written again");
 });
 
+test("leaving during a save protects an undo back to the old base", async () => {
+  const pending = deferred<Response>();
+  const edited = saved.markdown + " edit";
+  const { api, writes } = recordingApi((_request, body) =>
+    body.markdown === edited ? pending.promise : Response.json(saved),
+  );
+  await mount(createElement(App, { api, initialId: saved.id }));
+  await inputDocument(edited);
+  await saveNow();
+  assert.equal(writes.length, 1);
+  await act(async () => {
+    undo(editor());
+  });
+  assert.equal(editor().state.sliceDoc(), saved.markdown);
+  const leave = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leave);
+  assert.ok(leave.defaultPrevented);
+  const sha = "2".repeat(40);
+  await act(async () => {
+    pending.resolve(Response.json({ ...saved, markdown: edited, sha }));
+  });
+  assert.deepEqual(writes[1]?.body, { markdown: saved.markdown, sha });
+  assert.equal(writes[1]?.request.keepalive, true);
+});
+
 test("continuous typing is still saved at the maximum interval", async () => {
   fakeTimers();
   const { api, writes } = recordingApi();

@@ -173,15 +173,14 @@ export const NoteView = forwardRef<
     let absorbSpaceAt: number | null = null;
     /** The todo shortcut for text committed by an IME, once the composition has ended. */
     const composedShortcut = (view: EditorView, tries = 5) => {
-      if (rawRef.current || view.state.readOnly) return;
-      if (view.composing) {
+      if (editor.current !== view || rawRef.current || view.state.readOnly) return;
+      if (view.composing || view.compositionStarted) {
         if (tries > 0) setTimeout(() => composedShortcut(view, tries - 1), 20);
         return;
       }
       const { head, empty } = view.state.selection.main;
-      const doc = view.state.doc.toString();
-      if (!empty || !/[\]］」]$/.test(doc.slice(0, head))) return;
-      const todo = todoShortcut(doc, head);
+      if (!empty || !head || !/[\]］」]/.test(view.state.doc.sliceString(head - 1, head))) return;
+      const todo = todoShortcut(view.state.doc.toString(), head);
       if (!todo) return;
       view.dispatch({
         changes: { from: todo.from, to: todo.to, insert: todo.insert },
@@ -215,23 +214,19 @@ export const NoteView = forwardRef<
           EditorView.inputHandler.of((view, from, to, insert) => {
             const absorb = absorbSpaceAt;
             absorbSpaceAt = null;
-            if (rawRef.current) return false;
-            if (from !== to && !view.state.readOnly && !view.composing) {
-              const wrapped = wrapOnType(
-                view.state.doc.toString(),
-                { start: from, end: to },
-                insert,
-              );
+            // Let the IME own the selection until commit, including its first replacement.
+            if (rawRef.current || view.state.readOnly || view.composing || view.compositionStarted)
+              return false;
+            if (from !== to && insert.length === 1 && "*_`~[".includes(insert)) {
+              const doc = view.state.doc.toString();
+              const wrapped = wrapOnType(doc, { start: from, end: to }, insert);
               if (wrapped) {
-                applyEdit(view, view.state.doc.toString(), wrapped, "input.type");
+                applyEdit(view, doc, wrapped, "input.type");
                 return true;
               }
             }
             if (insert === " " && from === to && from === absorb) return true;
-            // IME input is left to CodeMirror (intercepting it duplicated the composed text);
-            // the shortcut is applied once the composition is committed (see the listener).
-            if (view.composing || view.compositionStarted) return false;
-            if (!/[\]］」]$/.test(insert) || view.state.readOnly) return false;
+            if (!/[\]］」]$/.test(insert)) return false;
             const doc = view.state.doc.toString();
             const typed = doc.slice(0, from) + insert + doc.slice(to);
             const caret = from + insert.length;
@@ -323,6 +318,7 @@ export const NoteView = forwardRef<
             // "「」" committed by the Japanese IME at a line start becomes a todo, like "[]".
             if (
               update.docChanged &&
+              !update.view.compositionStarted &&
               update.transactions.some((transaction) =>
                 transaction.isUserEvent("input.type.compose"),
               )
@@ -392,7 +388,9 @@ export const NoteView = forwardRef<
   useLayoutEffect(() => {
     const view = editor.current;
     if (view && focusAt != null) {
-      view.dispatch({ selection: { anchor: Math.min(focusAt, view.state.doc.length) } });
+      // focusAt is an offset in the saved string, where a CRLF occupies two code units.
+      const anchor = view.state.toText(source.slice(0, focusAt)).length;
+      view.dispatch({ selection: { anchor: Math.min(anchor, view.state.doc.length) } });
       focusWhenEditable();
     }
   }, [focusAt]);

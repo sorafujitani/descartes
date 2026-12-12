@@ -188,7 +188,7 @@ enum VimMode: String {
     if shownRevision != book.revision {
       shownRevision = book.revision
       // The page puts the caret below the title (after "# " in a new note).
-      call("load", book.text)
+      call("load", book.text, NSNull(), book.revision)
     }
     let options: [String: AnyHashable] = [
       "readOnly": book.busy, "raw": book.source,
@@ -238,7 +238,10 @@ enum VimMode: String {
       focusRequest = -1
       sync()
     case "change":
-      guard let markdown = body["markdown"] as? String, let book else { break }
+      // A queued message from the previous page or document must not edit the new note.
+      guard message.webView === webView, let book, body["revision"] as? Int == book.revision,
+        let markdown = body["markdown"] as? String
+      else { break }
       book.text = markdown
       // Checking a box saves right away, like the web app.
       if body["persist"] as? Bool == true { book.autosave() }

@@ -96,6 +96,25 @@ import XCTest
     XCTAssertFalse(book.dirty)
   }
 
+  func testUndoToOldBaseDuringSaveIsAutosavedWithNewSHA() async throws {
+    let store = FakeStore()
+    let book = notebook(store)
+    let original = "# Memo\n👩‍💻"
+    book.text = original
+    await book.flush()
+    store.hold = true
+    book.text += " edit"
+    book.autosave()
+    try await wait { store.saves.count == 2 }
+    book.text = original
+    store.release()
+    try await wait { store.saves.count == 3 && !book.saving }
+    XCTAssertEqual(store.saves.last?.markdown, original)
+    XCTAssertEqual(store.saves.last?.sha, String(repeating: "2", count: 40))
+    XCTAssertFalse(book.dirty)
+    try await wait { book.characterCount == original.count }
+  }
+
   func testConflictPausesAutosaveUntilAnExplicitSave() async throws {
     let store = FakeStore()
     let book = notebook(store)

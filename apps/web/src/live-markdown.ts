@@ -187,12 +187,12 @@ function taskDecorations(view: EditorView): DecorationSet {
         if (node.name === "Table") {
           // Tables keep their columns aligned in a monospaced font.
           for (
-            let line = view.state.doc.lineAt(node.from);
+            let line = view.state.doc.lineAt(Math.max(node.from, visible.from));
             ;
             line = view.state.doc.line(line.number + 1)
           ) {
             ranges.push(Decoration.line({ class: "cm-table" }).range(line.from));
-            if (line.to >= node.to || line.number >= view.state.doc.lines) break;
+            if (line.to >= Math.min(node.to, visible.to)) break;
           }
         }
         if (node.name === "ListMark") {
@@ -285,8 +285,12 @@ function taskDecorations(view: EditorView): DecorationSet {
           // caret is on that line, as in the Mac app; the Markdown itself is unchanged.
           const first = view.state.doc.lineAt(node.from);
           const last = view.state.doc.lineAt(node.to);
-          const closes = last.number > first.number && /^\s*(`{3,}|~{3,})\s*$/.test(last.text);
-          for (let number = first.number; number <= last.number; number++) {
+          // A shorter or different delimiter at EOF is literal code, not a closing fence.
+          const closes = last.number > first.number && node.node.lastChild?.name === "CodeMark";
+          // A single fence can span the entire note. Only decorate lines drawn by the view.
+          const start = view.state.doc.lineAt(Math.max(node.from, visible.from)).number;
+          const end = view.state.doc.lineAt(Math.min(node.to, visible.to)).number;
+          for (let number = start; number <= end; number++) {
             const line = view.state.doc.line(number);
             const fence = number === first.number || (number === last.number && closes);
             const editingLine = editing(line.from, line.to);
@@ -319,6 +323,12 @@ function taskDecorations(view: EditorView): DecorationSet {
 const liveMarkdown = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    private atomic?: DecorationSet;
+    atomicRanges() {
+      return (this.atomic ??= this.decorations.update({
+        filter: (_from, _to, value) => Boolean(value.spec.atomic),
+      }));
+    }
     constructor(view: EditorView) {
       this.decorations = taskDecorations(view);
     }
@@ -331,8 +341,10 @@ const liveMarkdown = ViewPlugin.fromClass(
         update.state.readOnly !== update.startState.readOnly ||
         update.state.facet(revealModalSyntax) !== update.startState.facet(revealModalSyntax) ||
         syntaxTree(update.state) !== syntaxTree(update.startState)
-      )
+      ) {
         this.decorations = taskDecorations(update.view);
+        this.atomic = undefined;
+      }
     }
   },
   { decorations: (plugin) => plugin.decorations },
@@ -342,9 +354,6 @@ export /** Hidden marks, widgets and their atomic ranges; dropped in raw (source
 const liveExtensions = [
   liveMarkdown,
   EditorView.atomicRanges.of(
-    (view) =>
-      view.plugin(liveMarkdown)?.decorations.update({
-        filter: (_from, _to, value) => Boolean(value.spec.atomic),
-      }) ?? Decoration.none,
+    (view) => view.plugin(liveMarkdown)?.atomicRanges() ?? Decoration.none,
   ),
 ];

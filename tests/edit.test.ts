@@ -52,6 +52,24 @@ test("return continues and exits lists, including inside a line, but not in fenc
   }
 });
 
+test("quoted list indentation neither crashes nor renumbers unrelated lists", () => {
+  const before = "4. one\n> 2. two";
+  const doc = before + "\n8. other";
+  const nested = indentItem(doc, before.length, false)!;
+  assert.equal(nested.text, "4. one\n>   2. two\n8. other");
+  assert.equal(nested.start, before.length + 2);
+  assert.equal(indentItem(nested.text, nested.start, true)?.text, doc);
+});
+
+test("fence state handles adjacent delimiters and ignores inline runs", () => {
+  for (const prefix of ["```\n```", "abc ```", "   ~~~~js\n~~~\n  ~~~~"]) {
+    const doc = prefix + "\n- item";
+    assert.equal(continueList(doc, doc.length)?.text, doc + "\n- ");
+  }
+  const code = "~~~js\n```\n~~~ not a closer\n- item";
+  assert.equal(continueList(code, code.length), undefined);
+});
+
 test("indent, task, heading, wrap and link keep the same markdown contract", () => {
   const indented = indentItem("- [ ] 日本語", 8, false);
   assert.equal(indented?.text, "  - [ ] 日本語");

@@ -48,6 +48,19 @@
       "expect": "# T\n- a\n  - b\n- c\nd"
     },
     {
+      "name": "indent and outdent a numbered item in a quote",
+      "doc": "# T\n> 1. 一\n> 2. 二",
+      "keys": "{tab}追記{backtab}{return}三",
+      "expect": "# T\n> 1. 一\n> 2. 二追記\n> 3. 三",
+      "caretAfter": "三"
+    },
+    {
+      "name": "return outdents an empty quoted numbered item without leaving the quote",
+      "doc": "# T\n>   1. ",
+      "keys": "{return}本文",
+      "expect": "# T\n> 1. 本文"
+    },
+    {
       "name": "numbered lists continue and end",
       "doc": "# T\n",
       "keys": "1. 一{return}二{return}{return}後",

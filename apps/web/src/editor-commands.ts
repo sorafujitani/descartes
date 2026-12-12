@@ -1,5 +1,5 @@
 import { EditorView, keymap } from "@codemirror/view";
-import { Annotation, EditorState } from "@codemirror/state";
+import { Annotation, EditorState, Text } from "@codemirror/state";
 import {
   deleteCharForward,
   indentLess,
@@ -168,7 +168,8 @@ function minimalChange(previous: string, next: string) {
     end--;
     nextEnd--;
   }
-  return { from, to: end, insert: next.slice(from, nextEnd) };
+  // Shared commands use CodeMirror's internal LF offsets even for a CRLF file.
+  return { from, to: end, insert: Text.of(next.slice(from, nextEnd).split("\n")) };
 }
 
 /** Runs before the Markdown language and default keymaps, so these bindings win. */
@@ -176,11 +177,13 @@ export const noteKeymap = keymap.of([
   {
     key: "Enter",
     run: (view) =>
-      sharedCommand(closeFence)(view) ||
-      sharedCommand(codeIndent)(view) ||
-      sharedCommand(breakBeforeHeading)(view) ||
-      sharedCommand(continueList)(view) ||
-      insertNewline(view),
+      sharedCommand(
+        (text, caret) =>
+          closeFence(text, caret) ??
+          codeIndent(text, caret) ??
+          breakBeforeHeading(text, caret) ??
+          continueList(text, caret),
+      )(view) || insertNewline(view),
   },
   {
     key: "Backspace",
