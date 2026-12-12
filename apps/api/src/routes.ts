@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { titleOf, uuid } from "@descartes/shared";
-import { body, errorResponse, imageType, json } from "./http.ts";
+import { body, errorResponse, imageType, json, jsonBody } from "./http.ts";
 import { fail, type Repository } from "./repository.ts";
 import { operationOf, RequestMetrics, type RequestReport } from "./metrics.ts";
 
 const validId = new RegExp("^" + uuid + "$");
+const validSha = /^[a-f0-9]{40}$/;
 const validImage = new RegExp("^" + uuid + "\\.(png|jpg|webp)$");
 function cursorOf(raw = "0") {
   if (!/^\d+$/.test(raw)) fail(400, "Invalid cursor.");
@@ -118,16 +119,10 @@ export function createApi<Bindings extends object>(
   });
   async function save(req: Request, store: Repository, id?: string) {
     if (id && !validId.test(id)) fail(404, "Not found.");
-    const bytes = await body(req, 768 * 1024);
-    let data;
-    try {
-      data = JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      fail(400, "Invalid JSON.");
-    }
+    const data = await jsonBody(req, 768 * 1024);
     if (typeof data?.markdown !== "string" || !titleOf(data.markdown))
       fail(400, "1行目に「# タイトル」を入力してください。");
-    if (id && (typeof data.sha !== "string" || !/^[a-f0-9]{40}$/.test(data.sha)))
+    if (id && (typeof data.sha !== "string" || !validSha.test(data.sha)))
       fail(400, "Missing version.");
     return json(
       await store.save(id ?? crypto.randomUUID(), data.markdown, id ? data.sha : undefined),
@@ -140,6 +135,21 @@ export function createApi<Bindings extends object>(
   app.put("/api/docs/:id", (c) =>
     c.get("metrics").measure("save", () => save(c.req.raw, c.get("store"), c.req.param("id"))),
   );
+  app.put("/api/docs/:id/pin", async (c) => {
+    const id = c.req.param("id");
+    if (!validId.test(id)) fail(404, "Not found.");
+    const data = await jsonBody(c.req.raw, 256);
+    if (typeof data?.pinned !== "boolean") fail(400, "Invalid pin state.");
+    return json(await c.get("metrics").measure("pin", () => c.get("store").pin(id, data.pinned)));
+  });
+  app.delete("/api/docs/:id", async (c) => {
+    const id = c.req.param("id");
+    if (!validId.test(id)) fail(404, "Not found.");
+    const { sha } = (await jsonBody(c.req.raw, 256)) ?? {};
+    if (typeof sha !== "string" || !validSha.test(sha)) fail(400, "Missing version.");
+    await c.get("metrics").measure("delete", () => c.get("store").remove(id, sha));
+    return json({ deleted: true });
+  });
   app.post("/api/assets", async (c) => {
     const bytes = await body(c.req.raw, 4 * 1024 * 1024);
     return json(

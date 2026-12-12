@@ -12,8 +12,8 @@ export class Notebook extends DurableObject<Env> implements GitHubRepository {
   get #repository() {
     return (this.#store ??= github(this.env));
   }
-  privateOnly() {
-    return this.#repository.privateOnly();
+  privateOnly(options?: { fresh?: boolean }) {
+    return this.#repository.privateOnly(options);
   }
   list(cursor: number) {
     return this.#repository.list(cursor);
@@ -26,6 +26,12 @@ export class Notebook extends DurableObject<Env> implements GitHubRepository {
   }
   save(id: string, markdown: string, sha?: string) {
     return this.#repository.save(id, markdown, sha);
+  }
+  remove(id: string, sha: string) {
+    return this.#repository.remove(id, sha);
+  }
+  pin(id: string, pinned: boolean) {
+    return this.#repository.pin(id, pinned);
   }
   asset(name: string) {
     return this.#repository.asset(name);
@@ -70,11 +76,13 @@ export async function notebookFor(env: WorkerEnv): Promise<GitHubRepository> {
   if (!env.NOTEBOOK) fail(503, "Document repository not configured.");
   const stub = env.NOTEBOOK.get(env.NOTEBOOK.idFromName(await scopeOf(env)));
   return {
-    privateOnly: () => relay(() => stub.privateOnly()),
+    privateOnly: (options) => relay(() => stub.privateOnly(options)),
     list: (cursor) => relay(() => stub.list(cursor)),
     search: (query, cursor) => relay(() => stub.search(query, cursor)),
     get: (id) => relay(() => stub.get(id)),
     save: (id, markdown, sha) => relay(() => stub.save(id, markdown, sha)),
+    remove: (id, sha) => relay(() => stub.remove(id, sha)),
+    pin: (id, pinned) => relay(() => stub.pin(id, pinned)),
     asset: (name) => relay(() => stub.asset(name)),
     attach: (name, bytes) => relay(() => stub.attach(name, bytes)),
     warm: (blobBudget) => relay(() => stub.warm(blobBudget)),

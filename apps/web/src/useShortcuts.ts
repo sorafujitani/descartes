@@ -24,6 +24,8 @@ export function useShortcuts({
   text,
   save,
   switchTo,
+  togglePin,
+  deleteNote,
   area,
   finder,
   help,
@@ -40,6 +42,8 @@ export function useShortcuts({
   text: string;
   save: () => Promise<void>;
   switchTo: (id?: string) => void;
+  togglePin: () => void;
+  deleteNote: () => void;
   area: RefObject<NoteViewHandle | null>;
   finder: RefObject<HTMLInputElement | null>;
   help: RefObject<HTMLDialogElement | null>;
@@ -90,6 +94,18 @@ export function useShortcuts({
       if (target instanceof Element && target.closest("dialog")) return;
       if (target instanceof Element && target.closest(".note") && !event.metaKey && !event.ctrlKey)
         return;
+      if (action === "pin-note") {
+        if (!current) return;
+        event.preventDefault();
+        if (!event.repeat) togglePin();
+        return;
+      }
+      if (action === "delete-note") {
+        if (!current) return;
+        event.preventDefault();
+        if (!event.repeat) deleteNote();
+        return;
+      }
       if (typingFind && action === "continue") {
         event.preventDefault();
         find(true);
@@ -166,5 +182,5 @@ export function useShortcuts({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, current, query, save, switchTo, text]);
+  }, [busy, current, deleteNote, query, save, switchTo, text, togglePin]);
 }

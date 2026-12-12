@@ -179,5 +179,5 @@ export function useAutosave({
       clearTimeout(timer.current);
     };
   }, []);
-  return { flush, save, unsaved, startSession };
+  return { flush, save, unsaved, startSession, waitForSave: () => writing.current?.promise };
 }

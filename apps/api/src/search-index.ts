@@ -227,53 +227,74 @@ export class SearchIndex {
     if (oversized) console.warn(JSON.stringify({ event: "search_index_oversized", oversized }));
     return oversized;
   }
-  private searchStatement(source: Source, scope: string, terms: string[]) {
+  private searchStatement(
+    source: Source,
+    scope: string,
+    terms: string[],
+    pinned: readonly string[] = [],
+  ) {
     const titleMatches = `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(${heading}, t.value) = 0)`;
     const matches = `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE instr(b.search_text, t.value) = 0 AND instr(${heading}, t.value) = 0)`;
     const long = terms.filter((term) => [...term].length >= 3 && !term.includes("\0"));
     const trigram = long.length
       ? `AND (b.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?) OR b.title = '')`
       : "";
+    const hasPinned = pinned.length > 0;
+    const pinnedExpr = hasPinned
+      ? "CASE WHEN EXISTS (SELECT 1 FROM json_each(?) p WHERE p.value = e.id) THEN 1 ELSE 0 END"
+      : "0";
     const sql = `SELECT e.id AS id, CASE WHEN b.title = '' THEN e.id ELSE b.title END AS title,
       substr(b.markdown, CASE WHEN instr(b.markdown, char(10)) > 0 THEN instr(b.markdown, char(10)) + 1 ELSE length(b.markdown) + 1 END, 200) AS snippet,
-      CASE WHEN ${titleMatches} THEN 0 ELSE 1 END AS rank
+      CASE WHEN ${titleMatches} THEN 0 ELSE 1 END AS rank,
+      ${pinnedExpr} AS pinned
       FROM ${source.sql} e JOIN search_blobs b ON b.scope = ? AND b.sha = e.sha
-      WHERE ${matches} ${trigram} ORDER BY rank, title COLLATE NOCASE, id LIMIT 50`;
-    const params: unknown[] = [
-      JSON.stringify(terms),
-      ...source.params,
-      scope,
-      JSON.stringify(terms),
-    ];
+      WHERE ${matches} ${trigram} ORDER BY pinned DESC, rank, title COLLATE NOCASE, id LIMIT 50`;
+    const params: unknown[] = [JSON.stringify(terms)];
+    if (hasPinned) params.push(JSON.stringify(pinned));
+    params.push(...source.params, scope, JSON.stringify(terms));
     if (long.length)
       params.push(long.map((term) => '"' + term.replaceAll('"', '""') + '"').join(" AND "));
     return this.db.prepare(sql).bind(...params);
   }
+  private mapResults(rows: (SearchResult & { pinned?: number | boolean })[]): SearchResult[] {
+    return rows.map(({ pinned, ...row }) => (pinned ? { ...row, pinned: true } : row));
+  }
   /** Searches only `entries` (a bounded page), always bound as JSON. */
-  async search(entries: IndexEntry[], query: string): Promise<SearchResult[]> {
+  async search(
+    entries: IndexEntry[],
+    query: string,
+    pinned: readonly string[] = [],
+  ): Promise<SearchResult[]> {
     const terms = searchTerms(query);
     if (!entries.length || !terms.length) return [];
     const { results } = await this.searchStatement(
       jsonSource(entries),
       await this.scope,
       terms,
-    ).all<SearchResult>();
-    return results;
+      pinned,
+    ).all<SearchResult & { pinned?: number | boolean }>();
+    return this.mapResults(results);
   }
   /**
    * Checks completeness and searches the whole tree in one D1 round trip. Returns `null` while
    * some current document is not indexed yet, because partial results would silently miss matches.
    */
-  async searchComplete(entries: IndexEntry[], query: string): Promise<SearchResult[] | null> {
+  async searchComplete(
+    entries: IndexEntry[],
+    query: string,
+    pinned: readonly string[] = [],
+  ): Promise<SearchResult[] | null> {
     const terms = searchTerms(query);
     if (!entries.length || !terms.length) return [];
     const scope = await this.scope;
     const [count, found] = await this.inTree(entries, (source) => [
       this.containsStatement(source, scope),
-      this.searchStatement(source, scope, terms),
+      this.searchStatement(source, scope, terms, pinned),
     ]);
     if ((count.results?.[0] as { count: number } | undefined)?.count !== entries.length)
       return null;
-    return (found.results ?? []) as SearchResult[];
+    return this.mapResults(
+      (found.results ?? []) as (SearchResult & { pinned?: number | boolean })[],
+    );
   }
 }

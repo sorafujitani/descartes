@@ -13,6 +13,7 @@ import SwiftUI
   typealias Store = (_ markdown: String, _ base: Document?) async throws -> Document
   /// Fetches the title list; `nil` means the list with the given ETag is still current.
   typealias Lister = (_ etag: String?) async throws -> TitleList?
+  typealias Pinner = (_ id: UUID, _ pinned: Bool) async throws -> Bool
 
   @Published var text = "# " {
     didSet { if text != oldValue { scheduleAutosave() } }
@@ -48,6 +49,7 @@ import SwiftUI
   var timing = Timing()
   private let store: Store
   private let lister: Lister
+  private let pinner: Pinner
   private let listFile: URL
   private var listETag: String?
   private var refreshTask: Task<Void, Never>?
@@ -59,10 +61,14 @@ import SwiftUI
 
   /// `listFile` keeps the last complete title list (ids and titles only, never note bodies) so
   /// the picker has something to show before the network answers.
-  init(demo: Bool, store: Store? = nil, lister: Lister? = nil, listFile: URL? = nil) {
+  init(
+    demo: Bool, store: Store? = nil, lister: Lister? = nil, pinner: Pinner? = nil,
+    listFile: URL? = nil
+  ) {
     self.demo = demo
     self.store = store ?? { try await API(demo: demo).save($0, base: $1) }
     self.lister = lister ?? { try await API(demo: demo).list(etag: $0) }
+    self.pinner = pinner ?? { try await API(demo: demo).pin($0, pinned: $1) }
     self.listFile =
       listFile
       ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -70,11 +76,17 @@ import SwiftUI
     if let data = try? Data(contentsOf: self.listFile),
       let cached = try? JSONDecoder().decode(TitleList.self, from: data)
     {
-      items = cached.items
+      items = Summary.sorted(cached.items)
       listETag = cached.etag
     }
   }
   var dirty: Bool { text != (base?.markdown ?? "# ") }
+  var isPinned: Bool {
+    guard let id = base?.id else { return false }
+    return items.first(where: { $0.id == id })?.pinned ?? (base?.pinned ?? false)
+  }
+  var canPin: Bool { base != nil && !busy && !picking }
+  var canDelete: Bool { base != nil && !busy && !picking }
   static func title(of text: String) -> String {
     let first = text.prefix(while: { !$0.isNewline })
     return first.hasPrefix("# ") ? first.dropFirst(2).trimmingCharacters(in: .whitespaces) : ""
@@ -146,25 +158,30 @@ import SwiftUI
     picking = true
     refreshList()
   }
+  private func persistTitleList() {
+    try? FileManager.default.createDirectory(
+      at: listFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? JSONEncoder().encode(TitleList(etag: listETag, items: items)).write(
+      to: listFile, options: .atomic)
+  }
   /// Revalidates the title list in the background. An unchanged list costs an empty 304.
   func refreshList() {
     guard refreshTask == nil else { return }
     refreshing = true
     refreshTask = Task { [self] in
       defer {
-        refreshing = false
-        refreshTask = nil
+        if !Task.isCancelled {
+          refreshing = false
+          refreshTask = nil
+        }
       }
       do {
-        guard let fresh = try await lister(listETag) else { return }
-        items = fresh.items
+        guard let fresh = try await lister(listETag), !Task.isCancelled else { return }
+        items = Summary.sorted(fresh.items)
         listETag = fresh.etag
-        try? FileManager.default.createDirectory(
-          at: listFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // The cache is only a head start, so failing to write it is not worth reporting.
-        try? JSONEncoder().encode(fresh).write(to: listFile, options: .atomic)
+        persistTitleList()
       } catch {
-        message = error.localizedDescription
+        if !Task.isCancelled { message = error.localizedDescription }
       }
     }
   }
@@ -177,6 +194,69 @@ import SwiftUI
       }
     }
   }
+  func setPinned(_ id: UUID, pinned: Bool) async {
+    guard !busy else { return }
+    busy = true
+    message = ""
+    defer { busy = false }
+    do {
+      let next = try await pinner(id, pinned)
+      // An older title refresh must not revert the new pin state.
+      refreshTask?.cancel()
+      refreshTask = nil
+      refreshing = false
+      if var current = base, current.id == id {
+        current.pinned = next
+        base = current
+      }
+      if let index = items.firstIndex(where: { $0.id == id }) {
+        items[index].pinned = next
+      } else if let current = base, current.id == id {
+        items.append(Summary(id: current.id, title: current.title, pinned: next))
+      }
+      items = Summary.sorted(items)
+      listETag = nil
+      persistTitleList()
+    } catch {
+      message = error.localizedDescription
+    }
+  }
+  func togglePin() {
+    guard canPin, let id = base?.id else { return }
+    let next = !isPinned
+    Task { await setPinned(id, pinned: next) }
+  }
+  func deleteCurrent(confirm: (Document, Bool) async -> Bool) async {
+    guard canDelete, let document = base else { return }
+    busy = true
+    editor.sync()
+    autosaveTimer?.cancel()
+    defer {
+      busy = false
+      editor.sync()
+      if dirty && !paused { scheduleAutosave() }
+    }
+    guard await confirm(document, dirty) else { return }
+
+    // Wait for the write already in flight, without submitting drafts queued for autosave.
+    _ = await saveTask?.value
+    do {
+      guard let current = base, current.id == document.id else { return }
+      try await API(demo: demo).remove(current)
+      // An older title refresh must not restore the deleted item to memory or disk.
+      refreshTask?.cancel()
+      refreshTask = nil
+      refreshing = false
+      items.removeAll { $0.id == document.id }
+      listETag = nil
+      persistTitleList()
+      load(nil)
+      message = "削除しました"
+    } catch {
+      message = error.localizedDescription
+      if (error as? Problem)?.status == 409 { paused = dirty }
+    }
+  }
   /// Explicit save (⌘S). It also retries after a conflict or a failed autosave.
   func save() {
     guard !title.isEmpty else {
@@ -186,14 +266,15 @@ import SwiftUI
     guard dirty, !busy else { return }
     paused = false
     Task {
-      if await flush() { message = dirty ? "保存しました。続きの変更は未保存です" : "保存しました" }
+      guard !busy else { return }
+      if await flush(), !busy { message = dirty ? "保存しました。続きの変更は未保存です" : "保存しました" }
     }
   }
   /// Saves quietly when allowed: untitled drafts and paused (conflicting) notes are left alone.
   func autosave() {
     dirtySince = nil
     guard !paused, !busy, dirty, !title.isEmpty else { return }
-    Task { await flush() }
+    Task { if !busy { await flush() } }
   }
   private func scheduleAutosave(after delay: Duration? = nil) {
     autosaveTimer?.cancel()
@@ -234,8 +315,11 @@ import SwiftUI
         inFlight = draft
         again = false
         do {
-          let document = try await store(draft, original)
+          var document = try await store(draft, original)
           guard owner == revision else { return true }
+          if !document.pinned, original?.id == document.id, original?.pinned == true {
+            document.pinned = true
+          }
           // The response acknowledges only the submitted snapshot, never newer keystrokes.
           base = document
           message = ""

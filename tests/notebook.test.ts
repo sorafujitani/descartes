@@ -60,12 +60,37 @@ function namespace(objectEnv: WorkerEnv) {
 function githubFetch() {
   const calls = { tree: 0, lookups: 0, graphql: 0, blob: 0 };
   const original = globalThis.fetch;
+  let privateRepo = true;
+  let deleted = false;
+  let pinsFile: { sha: string; content: string } | undefined;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
-    if (path.endsWith("/u/notebook")) return Response.json({ private: true });
+    if (path.endsWith("/u/notebook")) return Response.json({ private: privateRepo });
     if (path.includes("/git/trees/")) {
       calls.tree++;
-      return Response.json({ tree: [{ path: `${id}.md`, type: "blob", sha }] });
+      const tree = deleted ? [] : [{ path: `${id}.md`, type: "blob", sha }];
+      if (pinsFile) tree.push({ path: "pins.json", type: "blob", sha: pinsFile.sha });
+      return Response.json({ tree });
+    }
+    if (path.endsWith(`/contents/docs/${id}.md`) && init?.method === "DELETE") {
+      if (JSON.parse(String(init.body)).sha !== sha) return new Response(null, { status: 409 });
+      deleted = true;
+      return Response.json({ content: null });
+    }
+    if (path.endsWith("/contents/docs/pins.json")) {
+      if (init?.method === "PUT") {
+        pinsFile = {
+          sha: "3".repeat(40),
+          content: Buffer.from(JSON.parse(String(init.body)).content, "base64").toString(),
+        };
+        return Response.json({ content: { sha: pinsFile.sha } });
+      }
+      if (!pinsFile) return new Response(null, { status: 404 });
+      return Response.json({
+        sha: pinsFile.sha,
+        encoding: "base64",
+        content: Buffer.from(pinsFile.content).toString("base64"),
+      });
     }
     if (path === "/graphql") {
       calls.graphql++;
@@ -79,7 +104,11 @@ function githubFetch() {
     if (path.endsWith("/contents/assets/" + image)) return new Response(null, { status: 404 });
     return new Response(null, { status: 500 });
   }) as typeof fetch;
-  return { calls, restore: () => (globalThis.fetch = original) };
+  return {
+    calls,
+    setPrivate: (value: boolean) => (privateRepo = value),
+    restore: () => (globalThis.fetch = original),
+  };
 }
 
 test("requests share one Durable Object adapter per notebook scope", async () => {
@@ -103,6 +132,48 @@ test("requests share one Durable Object adapter per notebook scope", async () =>
     // HTTP statuses survive the RPC hop.
     const missing = await app.fetch(new Request("https://app.test/api/assets/" + image), scoped);
     assert.equal(missing.status, 404);
+
+    // Pinning relays through the Durable Object and is reflected immediately in list & search.
+    const pin = await app.fetch(
+      new Request("https://app.test/api/docs/" + id + "/pin", {
+        method: "PUT",
+        headers: { "X-Descartes-Write": "1" },
+        body: JSON.stringify({ pinned: true }),
+      }),
+      scoped,
+    );
+    assert.equal(pin.status, 200);
+    assert.deepEqual(await pin.json(), { id, pinned: true });
+    assert.deepEqual(
+      await (await app.fetch(new Request("https://app.test/api/docs"), scoped)).json(),
+      {
+        items: [{ id, title: "共有", pinned: true }],
+        next: null,
+      },
+    );
+    assert.equal(
+      (await (await app.fetch(new Request("https://app.test/api/search?q=本文"), scoped)).json())
+        .items[0].pinned,
+      true,
+    );
+
+    const remove = (version: string) =>
+      app.fetch(
+        new Request("https://app.test/api/docs/" + id, {
+          method: "DELETE",
+          headers: { "X-Descartes-Write": "1" },
+          body: JSON.stringify({ sha: version }),
+        }),
+        scoped,
+      );
+    // A previously cached private response cannot authorize a deletion.
+    github.setPrivate(false);
+    assert.equal((await remove(sha)).status, 403);
+    github.setPrivate(true);
+    assert.equal((await remove("2".repeat(40))).status, 409);
+    assert.equal((await remove(sha)).status, 200);
+    const after = await app.fetch(new Request("https://app.test/api/search?q=本文"), scoped);
+    assert.deepEqual(await after.json(), { items: [], next: null });
 
     // A rotated token addresses a fresh object.
     await notebookFor({ ...scoped, GITHUB_TOKEN: "rotated" });

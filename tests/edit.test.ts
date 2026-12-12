@@ -71,6 +71,35 @@ test("indent, task, heading, wrap and link keep the same markdown contract", () 
   assert.deepEqual(findMatch("AbC abc", "abc", 0, false), { start: 4, end: 7 });
 });
 
+test("formatting shortcuts remove formatting the selection is in, and skip line markers", () => {
+  const struck = "# T\n- [ ] ~~新規事業~~";
+  const plain = "# T\n- [ ] 新規事業";
+  const item = struck.indexOf("-");
+  const text = struck.indexOf("~");
+  const off = (start: number, end: number) => wrapSelection(struck, { start, end }, "~~");
+  // The whole line, marker included; the text with its tildes; the caret or part of it inside.
+  for (const [start, end] of [
+    [item, struck.length],
+    [text, struck.length],
+    [text + 4, text + 4],
+    [text + 3, text + 5],
+  ])
+    assert.equal(off(start, end).text, plain);
+  const part = off(text + 3, text + 5);
+  assert.equal(part.text.slice(part.start, part.end), "規事");
+  // Wrapping a whole item keeps its marker outside, and pressing again undoes it.
+  const on = wrapSelection(plain, { start: item, end: plain.length }, "~~");
+  assert.equal(on.text, struck);
+  assert.equal(on.text.slice(on.start, on.end), "新規事業");
+  assert.equal(wrapSelection(on.text, { start: item, end: on.text.length }, "~~").text, plain);
+  assert.equal(wrapSelection("## **太字**", { start: 0, end: 9 }, "**").text, "## 太字");
+  assert.equal(wrapSelection("a **太字** b", { start: 5, end: 5 }, "**").text, "a 太字 b");
+  assert.equal(wrapSelection("a *斜体* b", { start: 4, end: 4 }, "*").text, "a 斜体 b");
+  assert.equal(wrapSelection("a `code` b", { start: 4, end: 4 }, "`").text, "a code b");
+  // A strikethrough elsewhere on the line is left alone.
+  assert.equal(wrapSelection("~~a~~ b", { start: 6, end: 7 }, "~~").text, "~~a~~ ~~b~~");
+});
+
 test("preview toggles the nth task, including duplicates, and skips fenced items", () => {
   const source = [
     "- [ ] a",

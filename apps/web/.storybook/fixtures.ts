@@ -1,4 +1,10 @@
-import { matchDocument, searchTerms, type client, type Document } from "@descartes/shared";
+import {
+  matchDocument,
+  rankResults,
+  searchTerms,
+  type client,
+  type Document,
+} from "@descartes/shared";
 
 export const markdownFixture = `# 週末のメモ
 
@@ -59,11 +65,14 @@ export const documentFixtures: Document[] = [
 
 /** In-memory only. No fetch, Cloudflare, GitHub, Access credentials or private notes. */
 export function createMockApi(
-  options: { listError?: string; searchError?: string; saveError?: string } = {},
+  options: { listError?: string; searchError?: string; saveError?: string; pinned?: string[] } = {},
 ) {
   const documents = new Map(documentFixtures.map((doc) => [doc.id, { ...doc }]));
+  const pins = new Set(options.pinned ?? []);
   const saved: Document[] = [];
-  const summaries = () => [...documents.values()].map(({ id, title }) => ({ id, title }));
+  const withPin = <T extends { id: string }>(item: T): T =>
+    pins.has(item.id) ? { ...item, pinned: true } : item;
+  const summaries = () => [...documents.values()].map(({ id, title }) => withPin({ id, title }));
   const api: ReturnType<typeof client> = {
     async *pages(signal) {
       signal?.throwIfAborted();
@@ -79,15 +88,23 @@ export function createMockApi(
       signal?.throwIfAborted();
       const doc = documents.get(id);
       if (!doc) throw new Error("文書が見つかりません。");
-      return { ...doc };
+      return withPin({ ...doc });
     },
     async search(query, signal, onPage) {
       signal?.throwIfAborted();
       if (options.searchError) throw new Error(options.searchError);
-      const items = [...documents.values()].flatMap((doc) => {
-        const match = matchDocument(doc.id, doc.title, doc.markdown, searchTerms(query));
-        return match ? [match] : [];
-      });
+      const items = rankResults(
+        [...documents.values()].flatMap((doc) => {
+          const match = matchDocument(
+            doc.id,
+            doc.title,
+            doc.markdown,
+            searchTerms(query),
+            pins.has(doc.id),
+          );
+          return match ? [match] : [];
+        }),
+      );
       onPage?.(items);
       return { items };
     },
@@ -101,11 +118,24 @@ export function createMockApi(
       };
       documents.set(doc.id, doc);
       saved.push(doc);
-      return { ...doc };
+      return withPin({ ...doc });
+    },
+    async remove({ id, sha }) {
+      const doc = documents.get(id);
+      if (!doc || sha !== doc.sha) throw new Error("ノートを削除できませんでした。");
+      documents.delete(id);
+      pins.delete(id);
+      return { deleted: true };
+    },
+    async pin(id, pinned) {
+      if (!documents.has(id)) throw new Error("文書が見つかりません。");
+      if (pinned) pins.add(id);
+      else pins.delete(id);
+      return { id, pinned };
     },
     async attach() {
       throw new Error("Storybookでは画像アップロードを行いません。");
     },
   };
-  return { api, saved };
+  return { api, saved, pins };
 }

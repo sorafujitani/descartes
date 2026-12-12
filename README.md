@@ -32,6 +32,10 @@ pnpm build:macos
 
 Copy `apps/macos/dist/Descartes.app` to `~/Applications` and open it. The build is signed for local use only and is not notarized.
 
+To pin or unpin an open note across the web and Mac apps, click the pin button, choose **File → ノートをピン留め**, or press **⌘⌥P**. Pinned notes appear at the top of the note switcher and search results.
+
+To delete an open note, click the trash button to the right of **+**, choose **File → ノートを削除…**, or press **⌘⇧D**. The confirmation shows the note's title. Only **削除** deletes it.
+
 Choose **View → Vimキーバインド** to enable Vim keys in the note editor. The setting is off by default and is remembered across launches. Notes open in Normal mode; press `i` to type, `Esc` to return to Normal, and `v`, `V`, or `Ctrl-V` to select text. Use `/` to search and `:w` or **⌘S** to save. Commands operate on the underlying Markdown; use the `Markdown記号を表示` button to see the source when needed. The web app and the note picker keep their usual keys.
 
 This uses CodeMirror's Vim emulation, not a running Vim instance. It supports motions, operators, text objects, counts, registers, macros, and a subset of Ex commands. It does not load `.vimrc` or Vim plugins.

@@ -10,7 +10,10 @@ export type RequestReport = {
 export function operationOf(path: string, method: string) {
   if (path === "/api/search") return "search";
   if (path === "/api/docs") return method === "POST" ? "create" : "list";
-  if (path.startsWith("/api/docs/")) return method === "PUT" ? "save" : "read";
+  if (path.startsWith("/api/docs/")) {
+    if (path.endsWith("/pin") && method === "PUT") return "pin";
+    return method === "DELETE" ? "delete" : method === "PUT" ? "save" : "read";
+  }
   if (path.startsWith("/api/assets")) return method === "POST" ? "attach" : "asset";
   return "not-found";
 }

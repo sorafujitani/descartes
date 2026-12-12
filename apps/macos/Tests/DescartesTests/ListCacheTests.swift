@@ -161,4 +161,36 @@ final class ListCacheTests: XCTestCase {
     XCTAssertEqual(book.items, [second])
     XCTAssertEqual(book.message, "offline")
   }
+
+  @MainActor func testPinningSortsPinnedNotesFirstAndPersistsToCache() async throws {
+    let file = try temporaryFile()
+    var pinCalls: [(UUID, Bool)] = []
+    let book = Notebook(
+      demo: true,
+      lister: { _ in TitleList(etag: "\"v1\"", items: [self.first, self.second]) },
+      pinner: { id, pinned in
+        pinCalls.append((id, pinned))
+        return pinned
+      },
+      listFile: file)
+    book.refreshList()
+    try await settle(book)
+    XCTAssertEqual(book.items.map(\.title), ["A", "B"])
+
+    await book.setPinned(second.id, pinned: true)
+    XCTAssertEqual(pinCalls.count, 1)
+    XCTAssertEqual(pinCalls[0].0, second.id)
+    XCTAssertEqual(pinCalls[0].1, true)
+    XCTAssertEqual(book.items.map(\.title), ["B", "A"])
+    XCTAssertEqual(book.items.map(\.pinned), [true, false])
+
+    let cached = try JSONDecoder().decode(TitleList.self, from: Data(contentsOf: file))
+    XCTAssertNil(cached.etag)
+    XCTAssertEqual(cached.items.map(\.title), ["B", "A"])
+    XCTAssertEqual(cached.items.map(\.pinned), [true, false])
+
+    await book.setPinned(second.id, pinned: false)
+    XCTAssertEqual(book.items.map(\.title), ["A", "B"])
+    XCTAssertEqual(book.items.map(\.pinned), [false, false])
+  }
 }

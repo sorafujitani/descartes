@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { NotePalette, recentNotes, rememberNote } from "./NotePalette";
+import { NotePalette, forgetRecentNote, recentNotes, rememberNote } from "./NotePalette";
 import { NoteView, type NoteViewHandle } from "./NoteView";
 import { EditToolbar } from "./EditToolbar";
 import { useAutosave, blank } from "./useAutosave";
@@ -28,7 +28,15 @@ export function App({
   const [initialId] = useState(() =>
     requestedId !== undefined ? requestedId : (defaultId ?? recentNotes()[0] ?? null),
   );
-  const { docs, loading: listing, error: listError, revision, upsert } = useDocuments(api);
+  const {
+    docs,
+    loading: listing,
+    error: listError,
+    revision,
+    upsert,
+    setPinned,
+    remove,
+  } = useDocuments(api);
   const [current, setCurrent] = useState<Document>(),
     [text, setText] = useState(blank);
   const [busy, setBusy] = useState(Boolean(initialId)),
@@ -80,7 +88,7 @@ export function App({
     return () => controller.abort();
   }, []);
   const { prefetch, load, forget } = usePrefetch(api, currentRef);
-  const { flush, save, unsaved, startSession } = useAutosave({
+  const { flush, save, unsaved, startSession, waitForSave } = useAutosave({
     api,
     upsert,
     text,
@@ -138,6 +146,40 @@ export function App({
     },
     [run, select],
   );
+  const currentPinned = Boolean(
+    current && (docs.find((doc) => doc.id === current.id)?.pinned ?? current.pinned),
+  );
+  function togglePin() {
+    const doc = currentRef.current;
+    if (!doc) return;
+    const next = !(docs.find((item) => item.id === doc.id)?.pinned ?? Boolean(doc.pinned));
+    void run(async () => {
+      const result = await api.pin(doc.id, next);
+      setPinned(doc.id, result.pinned, doc.title);
+      if (currentRef.current?.id === doc.id) {
+        const updated: Document = { ...currentRef.current };
+        if (result.pinned) updated.pinned = true;
+        else delete updated.pinned;
+        currentRef.current = updated;
+        setCurrent(updated);
+      }
+    });
+  }
+  function deleteNote() {
+    const doc = currentRef.current;
+    if (!doc) return;
+    void run(async () => {
+      const warning = unsaved() ? "\n保存されていない変更も破棄されます。" : "";
+      if (!confirm(`「${doc.title}」を削除しますか？${warning}`)) return;
+      // Wait for a save already in flight, but do not write a draft we are about to discard.
+      await waitForSave();
+      await api.remove(currentRef.current ?? doc);
+      forget(doc.id);
+      forgetRecentNote(doc.id);
+      remove(doc.id);
+      select();
+    });
+  }
   async function attach(file?: File) {
     if (!file) return;
     await run(async () => {
@@ -160,6 +202,8 @@ export function App({
     text,
     save,
     switchTo,
+    togglePin,
+    deleteNote,
     area,
     finder,
     help,
@@ -263,6 +307,50 @@ export function App({
               <circle cx="10.5" cy="6" r="1" fill="currentColor" />
             </svg>
           </button>
+          {current && (
+            <button
+              type="button"
+              className={currentPinned ? "icon pinned" : "icon"}
+              aria-label={currentPinned ? "ピン留めを解除" : "ノートをピン留め"}
+              title={currentPinned ? "ピン留めを解除 (⌘⌥P)" : "ノートをピン留め (⌘⌥P)"}
+              aria-pressed={currentPinned}
+              aria-keyshortcuts="Meta+Alt+P"
+              disabled={busy}
+              onClick={togglePin}
+            >
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                <path
+                  d="M6 2.5h4l.5 4 2 2v1H8.75V13.5L8 14.5l-.75-1V9.5H3.5v-1l2-2 .5-4Z"
+                  fill={currentPinned ? "currentColor" : "none"}
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+          {current && (
+            <button
+              type="button"
+              className="icon"
+              aria-label="ノートを削除"
+              title="ノートを削除 (⌘⇧D)"
+              aria-keyshortcuts="Meta+Shift+D"
+              disabled={busy}
+              onClick={deleteNote}
+            >
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16">
+                <path
+                  d="M2.5 4.5h11M6 4.5V2.5h4v2M4 4.5l.6 9h6.8l.6-9M7 7v4m2-4v4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className="icon"
@@ -320,6 +408,12 @@ export function App({
       <dialog ref={help} aria-label="ショートカット">
         <h2>ショートカット</h2>
         <ul>
+          <li>
+            <kbd>⌘⌥P</kbd> ノートをピン留め / 解除
+          </li>
+          <li>
+            <kbd>⌘⇧D</kbd> ノートを削除（確認あり）
+          </li>
           {shortcutHelp.map(([keys, label]) => (
             <li key={keys}>
               <kbd>{keys}</kbd> {label}

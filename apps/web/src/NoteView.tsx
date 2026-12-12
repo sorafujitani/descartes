@@ -10,7 +10,8 @@ import { linkAt, todoShortcut, wrapOnType } from "@descartes/shared";
 import { EditorView, drawSelection, keymap } from "@codemirror/view";
 import { defaultKeymap, history, isolateHistory, historyKeymap } from "@codemirror/commands";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { syntaxHighlighting } from "@codemirror/language";
+import { Language, syntaxHighlighting } from "@codemirror/language";
+import type { MarkdownParser } from "@lezer/markdown";
 import {
   applyEdit,
   noteKeymap,
@@ -35,6 +36,23 @@ export type NoteViewHandle = {
 };
 const externalChange = Annotation.define<boolean>();
 const noKeyboardExtension: Extension = [];
+
+// Extend the bare GFM language without pulling in the HTML, CSS and JavaScript parsers.
+const noteLanguage = new Language(
+  markdownLanguage.data,
+  (markdownLanguage.parser as MarkdownParser).configure({
+    parseBlock: [
+      {
+        // A single dash starts an empty list item, not an underline for the preceding paragraph.
+        // Longer underlines still work as Setext headings.
+        name: "EmptyDashList",
+        endLeaf: (_context, line) => /^-[ \t]*$/.test(line.text.slice(line.pos)),
+      },
+    ],
+  }),
+  [],
+  markdownLanguage.name,
+);
 
 /** One document, one selection/undo history. Markdown is never split into form fields or reserialized. */
 export const NoteView = forwardRef<
@@ -156,10 +174,7 @@ export const NoteView = forwardRef<
           access.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
           keyboard.current.of(keyboardExtension),
           noteKeymap,
-          // The bare GFM language, not markdown(): that always bundles HTML, CSS and JavaScript
-          // parsers (about a fifth of the app) for inline HTML, which this editor never styles.
-          // Its keymap, HTML completion and URL paste are replaced by our own commands anyway.
-          markdownLanguage,
+          noteLanguage,
           keymap.of([...historyKeymap, ...defaultKeymap]),
           syntaxHighlighting(proseHighlight),
           live.current.of(raw ? [] : liveExtensions),

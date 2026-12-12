@@ -6,6 +6,7 @@ import { SingleFlight } from "./single-flight.ts";
 
 /** A document of the current tree; `size` is the blob size in bytes when GitHub reports it. */
 export type Entry = IndexEntry & { size?: number };
+export type TreeSnapshot = { entries: Entry[]; pinsSha?: string };
 const docPath = new RegExp("^docs/(" + uuid + ")\\.md$");
 const TREE_TTL = 15_000;
 
@@ -22,16 +23,16 @@ export function documentTree(
 ) {
   // Only the docs subtree is listed, so screenshots in assets/ can never make the tree truncate.
   const docsTree = "/git/trees/" + encodeURIComponent(branch + ":docs");
-  let tree: { entries: Entry[]; etag?: string; expires: number } | undefined;
+  let tree: { snapshot: TreeSnapshot; etag?: string; expires: number } | undefined;
   let generation = 0;
-  const loading = new SingleFlight<"tree", Entry[], number>();
+  const loading = new SingleFlight<"tree", TreeSnapshot, number>();
   return {
     invalidate() {
       generation++;
       tree = undefined;
     },
-    async read(): Promise<Entry[]> {
-      if (tree && tree.expires > now()) return tree.entries;
+    async read(): Promise<TreeSnapshot> {
+      if (tree && tree.expires > now()) return tree.snapshot;
       const version = generation;
       const previous = tree;
       return loading.run("tree", version, async () => {
@@ -45,34 +46,40 @@ export function documentTree(
           // A missing branch and a branch without docs/ both 404; only the latter is an empty notebook.
           await call("/git/trees/" + encodeURIComponent(branch));
         }
-        let entries: Entry[];
-        if (response?.status === 304 && previous) entries = previous.entries;
+        let snapshot: TreeSnapshot;
+        if (response?.status === 304 && previous) snapshot = previous.snapshot;
         else {
           const data = response ? await response.json() : { tree: [] };
           if (data.truncated) fail(503, "Repository tree is too large.");
-          entries = [];
+          const entries: Entry[] = [];
+          let pinsSha: string | undefined;
           for (const f of data.tree as {
             path: string;
             sha: string;
             type: string;
             size?: number;
           }[]) {
+            if (f.type === "blob" && f.path === "pins.json") {
+              pinsSha = f.sha;
+              continue;
+            }
             const id = f.type === "blob" && docPath.exec("docs/" + f.path)?.[1];
             if (id) entries.push({ id, sha: f.sha, size: f.size });
           }
           entries.sort((a, b) => a.id.localeCompare(b.id));
           if (version === generation) await fetched(entries);
+          snapshot = { entries, pinsSha };
         }
         if (version === generation) {
           tree = {
-            entries,
+            snapshot,
             etag:
               response?.headers.get("ETag") ??
               (response?.status === 304 ? previous?.etag : undefined),
             expires: now() + TREE_TTL,
           };
         }
-        return entries;
+        return snapshot;
       });
     },
   };

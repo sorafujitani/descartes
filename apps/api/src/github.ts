@@ -1,8 +1,8 @@
-import { titleOf, searchTerms, type Document } from "@descartes/shared";
+import { titleOf, searchTerms, uuid, type Document } from "@descartes/shared";
 import { mapConcurrent, semaphore } from "./concurrency.ts";
 import { base64, decode, githubHttp, graphqlBlobs } from "./github-http.ts";
 import { Lru } from "./lru.ts";
-import { fail, type Repository } from "./repository.ts";
+import { fail, HttpError, type Repository } from "./repository.ts";
 import {
   INDEX_BATCH_BYTES,
   indexRow,
@@ -82,6 +82,11 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
   const titles = new Lru<string, string>(4096);
   // UTF-16 code units approximate the isolate memory held by each string.
   const contents = new Lru<string, string>(1024, CONTENT_BUDGET, (markdown) => markdown.length * 2);
+  const validDocId = new RegExp("^" + uuid + "$");
+  const emptyPins: ReadonlySet<string> = new Set();
+  const pinnedCache = new Lru<string, ReadonlySet<string>>(64);
+  const pinsLoading = new SingleFlight<string, ReadonlySet<string>>();
+  let lastPins: ReadonlySet<string> = emptyPins;
   // `undefined`: GraphQL returned no usable text, so the REST blob endpoint must be used.
   const loading = new SingleFlight<string, string | undefined>();
   const restLoading = new SingleFlight<string, string>();
@@ -110,6 +115,68 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
     if (!titles.has(sha)) remember(sha, markdown);
     contents.touch(sha);
     return markdown;
+  }
+  function parsePins(raw: string): Set<string> {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return new Set();
+      return new Set(
+        parsed.filter((item): item is string => typeof item === "string" && validDocId.test(item)),
+      );
+    } catch {
+      return new Set();
+    }
+  }
+  async function readPins(sha?: string, budget?: Budget): Promise<ReadonlySet<string>> {
+    if (!sha) {
+      lastPins = emptyPins;
+      return emptyPins;
+    }
+    const hit = pinnedCache.get(sha);
+    if (hit) {
+      lastPins = hit;
+      return hit;
+    }
+    const loaded = await pinsLoading.run(sha, undefined, async () => {
+      if (budget) budget.left = Math.max(0, budget.left - 1);
+      const data = await blobSlot(async () => (await call("/git/blobs/" + sha)).json());
+      if (data.encoding && data.encoding !== "base64") fail(502, "Invalid GitHub blob encoding.");
+      const set = parsePins(decode(data.content));
+      pinnedCache.set(sha, set);
+      return set;
+    });
+    lastPins = loaded;
+    return loaded;
+  }
+  async function updatePins(mutate: (current: Set<string>) => boolean) {
+    let fileSha: string | undefined;
+    let current = new Set<string>();
+    try {
+      const data = await (await call("/contents/docs/pins.json?ref=" + ref)).json();
+      if (data.encoding === "base64" && typeof data.content === "string")
+        current = parsePins(decode(data.content));
+      if (typeof data.sha === "string") fileSha = data.sha;
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 404) throw error;
+    }
+    if (!mutate(current)) {
+      if (fileSha) pinnedCache.set(fileSha, current);
+      lastPins = current;
+      return;
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify([...current].sort()));
+    const r = await call("/contents/docs/pins.json", {
+      method: "PUT",
+      body: JSON.stringify({
+        message: "Update docs/pins.json",
+        branch: env.GITHUB_BRANCH || "main",
+        content: base64(bytes),
+        sha: fileSha,
+      }),
+    });
+    const nextSha = (await r.json()).content.sha as string;
+    pinnedCache.set(nextSha, current);
+    lastPins = current;
   }
   function restBlob(sha: string) {
     return restLoading.run(sha, undefined, async () => {
@@ -271,26 +338,31 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
     if (markdown !== undefined) return markdown;
     return (await loading.peek(sha)) ?? restBlob(sha);
   }
-  function write(path: string, bytes: Uint8Array, sha?: string): Promise<string> {
+  function enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
     // Contents API writes to the same branch must be serialized, even for different files.
     const result = writes.then(async () => {
       try {
-        const r = await call("/contents/" + path, {
-          method: "PUT",
-          body: JSON.stringify({
-            message: "Save " + path,
-            branch: env.GITHUB_BRANCH || "main",
-            content: base64(bytes),
-            sha,
-          }),
-        });
-        return (await r.json()).content.sha as string;
+        return await operation();
       } finally {
         tree.invalidate();
       }
     });
     writes = result.catch(() => {});
     return result;
+  }
+  function write(path: string, bytes: Uint8Array, sha?: string): Promise<string> {
+    return enqueueWrite(async () => {
+      const r = await call("/contents/" + path, {
+        method: "PUT",
+        body: JSON.stringify({
+          message: "Save " + path,
+          branch: env.GITHUB_BRANCH || "main",
+          content: base64(bytes),
+          sha,
+        }),
+      });
+      return (await r.json()).content.sha as string;
+    });
   }
   async function privateOnly({ fresh = false } = {}) {
     // A short success-only window removes a GitHub round trip from most reads; writes never use it.
@@ -319,7 +391,7 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
       if (!index) return report;
       await privateOnly();
       const prunedBefore = prunedAt;
-      const entries = await tree.read();
+      const { entries } = await tree.read();
       report.documents = entries.length;
       // The tree read may already have pruned; otherwise prune here so every run bounds the table.
       if (prunedAt === prunedBefore) {
@@ -353,7 +425,9 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
       return report;
     },
     async list(cursor) {
-      const docs = await tree.read();
+      const { entries: docs, pinsSha } = await tree.read();
+      const budget = { left: PAGE_BUDGET };
+      const pins = await readPins(pinsSha, budget);
       const known = new Map<string, string>();
       for (const entry of docs.slice(cursor)) {
         const title = titles.get(entry.sha);
@@ -371,13 +445,15 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
         cursor,
         (sha) => !known.has(sha),
         indexUsable(),
-        { left: PAGE_BUDGET },
+        budget,
       );
       for (const { sha, markdown } of bodies) known.set(sha, titleOf(markdown).slice(0, 512));
       if (bodies.length) await indexed((database) => database.put(bodies));
-      const items = docs
-        .slice(cursor, end)
-        .map((f) => ({ id: f.id, title: known.get(f.sha) || f.id }));
+      const items = docs.slice(cursor, end).map((f) => ({
+        id: f.id,
+        title: known.get(f.sha) || f.id,
+        ...(pins.has(f.id) ? { pinned: true } : {}),
+      }));
       return { items, next: end < docs.length ? end : null };
     },
     async search(query, cursor = 0) {
@@ -387,26 +463,30 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
       // subrequests to be a useful fallback, so an outage is reported rather than hidden.
       const unavailable: () => never = () => fail(503, "検索インデックスを利用できません。");
       if (!indexUsable()) unavailable();
-      const entries = await tree.read();
-      const ready = await indexed((database) => database.searchComplete(entries, query));
+      const { entries, pinsSha } = await tree.read();
+      const budget = { left: PAGE_BUDGET };
+      const pins = [...(await readPins(pinsSha, budget))];
+      const ready = await indexed((database) => database.searchComplete(entries, query, pins));
       if (ready) return { items: ready, next: null };
       if (ready === undefined) unavailable();
       // A cold index is hydrated one page per request to stay within the subrequest budget.
-      const end = await hydrate(entries, cursor, { left: PAGE_BUDGET });
+      const end = await hydrate(entries, cursor, budget);
       if (end === undefined) unavailable();
       const last = end >= entries.length;
       if (last) {
-        const complete = await indexed((database) => database.searchComplete(entries, query));
+        const complete = await indexed((database) => database.searchComplete(entries, query, pins));
         if (complete) return { items: complete, next: null };
       }
       const page = entries.slice(cursor, end);
-      const items = await indexed((database) => database.search(page, query));
+      const items = await indexed((database) => database.search(page, query, pins));
       if (!items) unavailable();
       return { items, next: last ? null : end };
     },
     async get(id): Promise<Document> {
       // The tree SHA may be up to TREE_TTL old; saves stay safe because GitHub rejects stale SHAs.
-      const entry = (await tree.read()).find((e) => e.id === id);
+      const { entries, pinsSha } = await tree.read();
+      const entry = entries.find((e) => e.id === id);
+      const pins = await readPins(pinsSha);
       if (entry) {
         const { sha } = entry;
         let markdown = contents.has(sha)
@@ -418,7 +498,13 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
           await indexed((database) => database.put([{ sha, markdown: loaded }]));
           markdown = loaded;
         }
-        return { id, markdown, title: titleOf(markdown) || id, sha };
+        return {
+          id,
+          markdown,
+          title: titleOf(markdown) || id,
+          sha,
+          ...(pins.has(id) ? { pinned: true } : {}),
+        };
       }
       // Not in the snapshot yet (e.g. created by another isolate within the TTL): ask GitHub directly.
       const data = await (await call("/contents/docs/" + id + ".md?ref=" + ref)).json();
@@ -426,14 +512,63 @@ export function github(env: Env, send: typeof fetch = fetch, now = Date.now): Gi
       const markdown = decode(data.content);
       remember(data.sha, markdown);
       await indexed((database) => database.put([{ sha: data.sha, markdown }]));
-      return { id, markdown, title: titleOf(markdown) || id, sha: data.sha };
+      return {
+        id,
+        markdown,
+        title: titleOf(markdown) || id,
+        sha: data.sha,
+        ...(pins.has(id) ? { pinned: true } : {}),
+      };
     },
     async save(id, markdown, sha): Promise<Document> {
       const version = await write("docs/" + id + ".md", new TextEncoder().encode(markdown), sha);
       remember(version, markdown);
       // A derived-index failure must never turn a successful Git commit into a failed save.
       await indexed((database) => database.put([{ sha: version, markdown }]));
-      return { id, markdown, title: titleOf(markdown), sha: version };
+      return {
+        id,
+        markdown,
+        title: titleOf(markdown),
+        sha: version,
+        ...(lastPins.has(id) ? { pinned: true } : {}),
+      };
+    },
+    async remove(id, sha) {
+      const path = "docs/" + id + ".md";
+      await enqueueWrite(async () => {
+        const r = await call("/contents/" + path, {
+          method: "DELETE",
+          body: JSON.stringify({
+            message: "Delete " + path,
+            branch: env.GITHUB_BRANCH || "main",
+            sha,
+          }),
+        });
+        await r.body?.cancel().catch(() => {});
+        if (lastPins.has(id)) {
+          try {
+            await updatePins((current) => current.delete(id));
+          } catch {
+            /* The document is already deleted; stale pin IDs are ignored on read. */
+          }
+        }
+      });
+    },
+    async pin(id, pinned) {
+      const { entries } = await tree.read();
+      if (!entries.some((entry) => entry.id === id)) {
+        const r = await call("/contents/docs/" + id + ".md?ref=" + ref);
+        await r.body?.cancel().catch(() => {});
+      }
+      await enqueueWrite(async () => {
+        await updatePins((current) => {
+          const had = current.has(id);
+          if (pinned) current.add(id);
+          else current.delete(id);
+          return had !== pinned;
+        });
+      });
+      return { id, pinned };
     },
     async asset(name) {
       return call("/contents/assets/" + name + "?ref=" + ref, undefined, true);

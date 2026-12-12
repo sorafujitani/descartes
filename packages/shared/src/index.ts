@@ -1,9 +1,10 @@
 import { rankResults } from "./search.ts";
 
-export type Summary = { id: string; title: string };
+export type Summary = { id: string; title: string; pinned?: boolean };
 export type Document = Summary & { markdown: string; sha: string };
 export type Page<T> = { items: T[]; next: number | null };
 export type SearchResult = Summary & { snippet: string; rank: number };
+export type PinState = { id: string; pinned: boolean };
 export { matchDocument, normalizeSearch, rankResults, searchTerms } from "./search.ts";
 export const titleOf = (markdown: string) =>
   /^#\s+(.+?)\s*$/.exec(markdown.split("\n", 1)[0])?.[1]?.trim() || "";
@@ -119,7 +120,10 @@ export function client(
     async list(signal?: AbortSignal): Promise<Summary[]> {
       const docs = new Map<string, Summary>();
       for await (const page of pages(signal)) for (const doc of page) docs.set(doc.id, doc);
-      return [...docs.values()].sort((a, b) => a.title.localeCompare(b.title));
+      return [...docs.values()].sort(
+        (a, b) =>
+          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.title.localeCompare(b.title),
+      );
     },
     async search(query: string, signal?: AbortSignal, onPage?: (items: SearchResult[]) => void) {
       let items: SearchResult[] = [];
@@ -153,6 +157,18 @@ export function client(
         ...(keepalive ? { keepalive: true } : {}),
       });
     },
+    remove: ({ id, sha }: Pick<Document, "id" | "sha">) =>
+      request<{ deleted: true }>("docs/" + encodeURIComponent(id), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+        body: JSON.stringify({ sha }),
+      }),
+    pin: (id: string, pinned: boolean) =>
+      request<PinState>("docs/" + encodeURIComponent(id) + "/pin", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+        body: JSON.stringify({ pinned }),
+      }),
     attach: (file: File) =>
       request<{ path: string }>("assets", {
         method: "POST",

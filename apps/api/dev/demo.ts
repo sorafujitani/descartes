@@ -11,13 +11,16 @@ import { fail, type Repository } from "../src/repository.ts";
 import { createApi } from "../src/routes.ts";
 export function memoryStore(): Repository {
   const docs = new Map<string, Document>(),
+    pins = new Set<string>(),
     images = new Map<string, Uint8Array<ArrayBuffer>>();
+  const withPin = <T extends { id: string }>(item: T): T =>
+    pins.has(item.id) ? { ...item, pinned: true } : item;
   return {
     // The demo has no remote repository, so every check passes, fresh or not.
     async privateOnly(_options?: { fresh?: boolean }) {},
     async list(cursor) {
       // Like the GitHub adapter with known titles: the whole list in one page.
-      const items = Array.from(docs.values(), ({ id, title }) => ({ id, title }));
+      const items = Array.from(docs.values(), ({ id, title }) => withPin({ id, title }));
       return { items: items.slice(cursor), next: null };
     },
     async search(query, cursor = 0) {
@@ -26,14 +29,15 @@ export function memoryStore(): Repository {
       return {
         items: rankResults(
           page
-            .map((doc) => matchDocument(doc.id, doc.title, doc.markdown, terms))
+            .map((doc) => matchDocument(doc.id, doc.title, doc.markdown, terms, pins.has(doc.id)))
             .filter((result): result is SearchResult => result !== undefined),
         ),
         next: cursor + page.length < docs.size ? cursor + page.length : null,
       };
     },
     async get(id) {
-      return docs.get(id) ?? fail(404, "Not found.");
+      const doc = docs.get(id) ?? fail(404, "Not found.");
+      return withPin(doc);
     },
     async save(id, markdown, sha) {
       if (docs.get(id)?.sha !== sha)
@@ -43,7 +47,20 @@ export function memoryStore(): Repository {
       ).join("");
       const doc = { id, markdown, title: titleOf(markdown), sha: version };
       docs.set(id, doc);
-      return doc;
+      return withPin(doc);
+    },
+    async remove(id, sha) {
+      const current = docs.get(id) ?? fail(404, "Not found.");
+      if (current.sha !== sha)
+        fail(409, "ノートが更新されています。開き直してから削除してください。");
+      docs.delete(id);
+      pins.delete(id);
+    },
+    async pin(id, pinned) {
+      if (!docs.has(id)) fail(404, "Not found.");
+      if (pinned) pins.add(id);
+      else pins.delete(id);
+      return { id, pinned };
     },
     async asset(name) {
       return new Response(images.get(name) ?? fail(404, "Not found."));

@@ -1,4 +1,4 @@
-import type { Document, Page, SearchResult, Summary } from "@descartes/shared";
+import type { Document, Page, PinState, SearchResult, Summary } from "@descartes/shared";
 
 /** Storage boundary shared by the authenticated Worker and the loopback demo. */
 export interface Repository {
@@ -8,6 +8,8 @@ export interface Repository {
   search(query: string, cursor?: number): Promise<Page<SearchResult>>;
   get(id: string): Promise<Document>;
   save(id: string, markdown: string, sha?: string): Promise<Document>;
+  remove(id: string, sha: string): Promise<void>;
+  pin(id: string, pinned: boolean): Promise<PinState>;
   asset(name: string): Promise<Response>;
   attach(name: string, bytes: Uint8Array): Promise<{ path: string }>;
 }

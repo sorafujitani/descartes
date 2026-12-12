@@ -1,6 +1,8 @@
 export type Action =
   | "new"
   | "save"
+  | "pin-note"
+  | "delete-note"
   | "search"
   | "edit"
   | "help"
@@ -28,9 +30,24 @@ export function actionFor(event: KeyboardEvent): Action | null {
   const key = event.key;
   if (meta && event.altKey && key === "[") return "heading-prev";
   if (meta && event.altKey && key === "]") return "heading-next";
+  if (
+    meta &&
+    event.altKey &&
+    !event.shiftKey &&
+    (key.toLowerCase() === "p" || event.code === "KeyP")
+  )
+    return "pin-note";
   if (meta && event.shiftKey && key === "`") return "code";
   if (meta && event.shiftKey && key.toLowerCase() === "x") return "strike";
   if (meta && event.shiftKey && key.toLowerCase() === "g") return "find-prev";
+  if (
+    event.metaKey &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.ctrlKey &&
+    key.toLowerCase() === "d"
+  )
+    return "delete-note";
   if (!meta) {
     if (key === "Enter" && !event.shiftKey && !event.altKey) return "continue";
     if (key === "Tab") return event.shiftKey ? "outdent" : "indent";

@@ -147,15 +147,26 @@ function moveSelectedLines(view: EditorView, up: boolean) {
   if (moved) applyEdit(view, previous, moved, "move.line");
   return true;
 }
-/** ⌘← / Home first stops after a bullet or checkbox, then reaches the line start (as on the Mac). */
-function smartLineStart(view: EditorView) {
+/**
+ * ⌘← / Home first stops after a bullet or checkbox, then reaches the line start (as on the Mac).
+ * With ⇧ the selection extends to the same stops.
+ */
+function smartLineStart(view: EditorView, extend = false) {
   const range = view.state.selection.main;
-  if (!range.empty) return false;
+  if (!range.empty && !extend) return false;
   const line = view.state.doc.lineAt(range.head);
   const end = markerEnd(line.text);
+  if (end === undefined) return false;
+  const stop = line.from + end;
+  // The visual line start can be after the indentation of a nested item (it is, with Vim's
+  // revealed syntax), so stop whenever the default move would land at or before the marker.
+  // A wrapped continuation line starts past the marker and keeps the default move.
   const target = view.moveToLineBoundary(range, false);
-  if (end === undefined || target.head !== line.from || range.head <= line.from + end) return false;
-  view.dispatch({ selection: { anchor: line.from + end }, scrollIntoView: true });
+  if (range.head <= stop || target.head > stop) return false;
+  view.dispatch({
+    selection: { anchor: extend ? range.anchor : stop, head: stop },
+    scrollIntoView: true,
+  });
   return true;
 }
 /** Replace only the changed span, so undo history and other selections stay put. */
@@ -205,8 +216,12 @@ export const noteKeymap = keymap.of([
   },
   { key: "Alt-ArrowUp", run: (view) => moveSelectedLines(view, true) },
   { key: "Alt-ArrowDown", run: (view) => moveSelectedLines(view, false) },
-  { key: "Home", run: smartLineStart },
-  { mac: "Cmd-ArrowLeft", run: smartLineStart },
+  { key: "Home", run: (view) => smartLineStart(view), shift: (view) => smartLineStart(view, true) },
+  {
+    mac: "Cmd-ArrowLeft",
+    run: (view) => smartLineStart(view),
+    shift: (view) => smartLineStart(view, true),
+  },
   { key: "Mod-Enter", run: toggleTaskCommand },
   // Formatting lives in the editor's keymap (not only the page), so CodeMirror's own
   // bindings (⌘I selects the syntax node, ⌘L selects the line) never take these keys,

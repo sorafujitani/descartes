@@ -78,6 +78,62 @@ export const NewDocument: Story = {
   },
 };
 
+export const DeleteDocument: Story = {
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    const confirm = spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      const remove = await canvas.findByRole("button", { name: "ノートを削除" });
+      await userEvent.click(await canvas.findByRole("textbox", { name: "Markdown本文" }));
+      await userEvent.keyboard("{Meta>}{Shift>}D{/Shift}{/Meta}");
+      await expect(remove).toBeVisible();
+      await expect(confirm).toHaveBeenCalledTimes(1);
+      await expect(confirm).toHaveBeenCalledWith("「週末のメモ」を削除しますか？");
+      confirm.mockReturnValue(true);
+      await userEvent.keyboard("{Meta>}{Shift>}D{/Shift}{/Meta}");
+      await waitFor(() => expect(remove).not.toBeInTheDocument());
+      await userEvent.click(canvas.getByRole("button", { name: "ノート一覧" }));
+      const list = within(await canvas.findByRole("dialog", { name: "ノート一覧" }));
+      await expect(list.queryByRole("button", { name: "週末のメモ" })).not.toBeInTheDocument();
+      await expect(list.getByRole("button", { name: "仕事の記録" })).toBeVisible();
+    } finally {
+      confirm.mockRestore();
+    }
+  },
+};
+
+export const PinDocument: Story = {
+  args: { initialId: documentFixtures[2].id },
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    const pin = await canvas.findByRole("button", { name: "ノートをピン留め" });
+    await userEvent.click(pin);
+    await waitFor(() =>
+      expect(canvas.getByRole("button", { name: "ピン留めを解除" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      ),
+    );
+    await userEvent.click(canvas.getByRole("button", { name: "ノート一覧" }));
+    const palette = await canvas.findByRole("dialog", { name: "ノート一覧" });
+    const contents = within(palette);
+    await expect(palette).toHaveTextContent("ピン留め");
+    await expect(contents.getAllByRole("button")[0]).toHaveTextContent("読書ノート");
+    await userEvent.click(contents.getByRole("checkbox", { name: "本文も検索" }));
+    await userEvent.type(contents.getByRole("searchbox", { name: "本文も検索" }), "週末");
+    await waitFor(() => expect(contents.getAllByRole("button")[0]).toHaveTextContent("読書ノート"));
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(palette).not.toBeVisible());
+    await userEvent.click(canvas.getByRole("button", { name: "ピン留めを解除" }));
+    await waitFor(() =>
+      expect(canvas.getByRole("button", { name: "ノートをピン留め" })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      ),
+    );
+  },
+};
+
 export const PasteUndoAndSave: Story = {
   play: async ({ canvasElement, userEvent, loaded }) => {
     const canvas = within(canvasElement);

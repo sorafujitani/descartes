@@ -44,6 +44,8 @@ function keyboard(keys: string, mod: string) {
     // ⌘← / ⌘→ on the Mac (Home / End elsewhere), as in the Mac app.
     home: mod === "Meta" ? "{Meta>}{ArrowLeft}{/Meta}" : "{Home}",
     end: mod === "Meta" ? "{Meta>}{ArrowRight}{/Meta}" : "{End}",
+    "shift-home":
+      mod === "Meta" ? "{Shift>}{Meta>}{ArrowLeft}{/Meta}{/Shift}" : "{Shift>}{Home}{/Shift}",
     "cmd-return": `{${mod}>}{Enter}{/${mod}}`,
     "cmd-b": `{${mod}>}b{/${mod}}`,
     "cmd-i": `{${mod}>}i{/${mod}}`,
@@ -112,6 +114,38 @@ export const SharedScenarios: StoryObj<typeof meta> = {
       }
     }
     await expect(failures).toEqual([]);
+  },
+};
+
+export const EmptyListKeepsBodySize: StoryObj<typeof meta> = {
+  play: async ({ canvasElement, userEvent }) => {
+    const dom = await waitFor(() => {
+      const editor = canvasElement.querySelector<HTMLElement>(".cm-editor");
+      if (!editor) throw new Error("editor not mounted");
+      return editor;
+    });
+    const view = EditorView.findFromDOM(dom)!;
+    const doc = "# T\n\n事前タスク";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: doc } });
+    view.focus();
+    view.dispatch({ selection: { anchor: doc.length } });
+    const line = (number: number) => dom.querySelectorAll(".cm-line")[number];
+    const textSize = (element: Element) =>
+      parseFloat(getComputedStyle(element.firstElementChild ?? element).fontSize);
+    const bodySize = textSize(line(2));
+    await userEvent.keyboard("{Enter}-");
+    await expect(textSize(line(2))).toBe(bodySize);
+    await expect(textSize(line(3))).toBe(bodySize);
+    await userEvent.keyboard(" ");
+    await expect(textSize(line(2))).toBe(bodySize);
+    await expect(line(3).querySelector(".cm-bullet")).not.toBeNull();
+    await userEvent.keyboard("item");
+    await expect(view.state.doc.toString()).toBe(doc + "\n- item");
+    await expect(textSize(line(2))).toBe(bodySize);
+
+    const heading = doc + "\n---";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: heading } });
+    await expect(textSize(line(2))).toBeGreaterThan(bodySize);
   },
 };
 

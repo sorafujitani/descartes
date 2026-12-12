@@ -39,6 +39,14 @@ export async function body(req: Request, limit: number) {
   }
   return bytes;
 }
+export async function jsonBody(req: Request, limit: number) {
+  const bytes = await body(req, limit);
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    fail(400, "Invalid JSON.");
+  }
+}
 export function imageType(b: Uint8Array) {
   if ([137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => b[i] === v)) return "png";
   if (b[0] === 255 && b[1] === 216 && b[2] === 255) return "jpg";

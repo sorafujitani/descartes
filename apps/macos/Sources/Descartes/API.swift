@@ -3,6 +3,33 @@ import Foundation
 struct Summary: Codable, Equatable, Identifiable {
   let id: UUID
   let title: String
+  var pinned: Bool = false
+
+  init(id: UUID, title: String, pinned: Bool = false) {
+    self.id = id
+    self.title = title
+    self.pinned = pinned
+  }
+  enum CodingKeys: String, CodingKey { case id, title, pinned }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(UUID.self, forKey: .id)
+    title = try container.decode(String.self, forKey: .title)
+    pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+  }
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(id, forKey: .id)
+    try container.encode(title, forKey: .title)
+    if pinned { try container.encode(true, forKey: .pinned) }
+  }
+  /// Pinned notes always appear ahead of unpinned notes, then alphabetically by title.
+  static func sorted(_ items: [Summary]) -> [Summary] {
+    items.sorted { lhs, rhs in
+      if lhs.pinned != rhs.pinned { return lhs.pinned }
+      return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+    }
+  }
 }
 /// A complete title list and the validator the API sent with it (none for a multi-page list).
 struct TitleList: Codable, Equatable {
@@ -12,6 +39,32 @@ struct TitleList: Codable, Equatable {
 struct Document: Codable {
   let id: UUID
   let title, markdown, sha: String
+  var pinned: Bool = false
+
+  init(id: UUID, title: String, markdown: String, sha: String, pinned: Bool = false) {
+    self.id = id
+    self.title = title
+    self.markdown = markdown
+    self.sha = sha
+    self.pinned = pinned
+  }
+  enum CodingKeys: String, CodingKey { case id, title, markdown, sha, pinned }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(UUID.self, forKey: .id)
+    title = try container.decode(String.self, forKey: .title)
+    markdown = try container.decode(String.self, forKey: .markdown)
+    sha = try container.decode(String.self, forKey: .sha)
+    pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+  }
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(id, forKey: .id)
+    try container.encode(title, forKey: .title)
+    try container.encode(markdown, forKey: .markdown)
+    try container.encode(sha, forKey: .sha)
+    if pinned { try container.encode(true, forKey: .pinned) }
+  }
 }
 struct Problem: LocalizedError {
   let message: String
@@ -152,12 +205,26 @@ struct API {
       guard next > cursor else { throw Problem("Invalid cursor.") }
       cursor = next
     }
-    return TitleList(
-      etag: validator,
-      items: items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
+    return TitleList(etag: validator, items: Summary.sorted(items))
   }
   func get(_ id: UUID) async throws -> Document {
     try await request("docs/" + id.uuidString.lowercased())
+  }
+  func pin(_ id: UUID, pinned: Bool) async throws -> Bool {
+    struct Update: Encodable { let pinned: Bool }
+    struct Result: Decodable { let pinned: Bool }
+    let result: Result = try await request(
+      "docs/" + id.uuidString.lowercased() + "/pin", method: "PUT",
+      body: JSONEncoder().encode(Update(pinned: pinned)))
+    return result.pinned
+  }
+  func remove(_ document: Document) async throws {
+    struct Deletion: Encodable { let sha: String }
+    struct Result: Decodable { let deleted: Bool }
+    let result: Result = try await request(
+      "docs/" + document.id.uuidString.lowercased(), method: "DELETE",
+      body: JSONEncoder().encode(Deletion(sha: document.sha)))
+    guard result.deleted else { throw Problem("ノートを削除できませんでした。") }
   }
   func save(_ markdown: String, base: Document?) async throws -> Document {
     struct Edit: Encodable {

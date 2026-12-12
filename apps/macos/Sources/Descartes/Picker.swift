@@ -82,9 +82,13 @@ struct PickerSheet: View {
   @ObservedObject var book: Notebook
   @State private var selection: UUID?
   var rows: [Summary] {
-    book.items.filter {
-      book.query.isEmpty || $0.title.localizedCaseInsensitiveContains(book.query)
-    }
+    Self.filter(book.items, query: book.query)
+  }
+  static func filter(_ items: [Summary], query: String) -> [Summary] {
+    Summary.sorted(
+      items.filter {
+        query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+      })
   }
   func current(in list: [Summary]) -> UUID? {
     list.first(where: { $0.id == selection })?.id ?? list.first?.id
@@ -114,7 +118,9 @@ struct PickerSheet: View {
                 book.open(row.id)
               } label: {
                 HStack {
-                  Image(systemName: "doc.text")
+                  Image(systemName: row.pinned ? "pin.fill" : "doc.text")
+                    .foregroundStyle(
+                      row.pinned ? Color(nsColor: Theme.accent) : Color(nsColor: Theme.text))
                   Text(row.title).lineLimit(1)
                   Spacer()
                   if row.id == current {
@@ -125,7 +131,11 @@ struct PickerSheet: View {
               .buttonStyle(.plain).background(
                 row.id == current ? Color(nsColor: Theme.accent).opacity(0.13) : .clear,
                 in: RoundedRectangle(cornerRadius: 7)
-              ).id(row.id)
+              ).contextMenu {
+                Button(row.pinned ? "ピン留めを解除" : "ピン留め") {
+                  Task { await book.setPinned(row.id, pinned: !row.pinned) }
+                }
+              }.id(row.id)
             }
             if rows.isEmpty && !book.busy && !book.refreshing {
               Text("該当する文書はありません").font(.callout).foregroundStyle(.secondary).padding()

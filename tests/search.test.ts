@@ -9,9 +9,14 @@ test("Unicode-normalized multi-term search matches titles and body and ranks tit
   assert.deepEqual(terms, ["api", "保存"]);
   const body = matchDocument("1", "ノート", "# ノート\nAPIの保存を改善", terms)!;
   const title = matchDocument("2", "API 保存", "# API 保存\n実装", terms)!;
+  const pinnedBody = matchDocument("3", "メモ", "# メモ\nAPIの保存手順", terms, true)!;
   assert.equal(body.snippet, "APIの保存を改善");
   assert.equal(matchDocument("3", "API", "# API\n描画", terms), undefined);
   assert.equal(rankResults([body, title])[0].id, "2");
+  assert.deepEqual(
+    rankResults([body, title, pinnedBody]).map((item) => item.id),
+    ["3", "2", "1"],
+  );
   assert.equal(matchDocument("1", "Note", "# Note", []), undefined);
 });
 

@@ -511,3 +511,114 @@ test("a branch without docs/ is an empty notebook, but a missing branch still fa
   const missing = github(env, async () => new Response(null, { status: 404 }));
   await assert.rejects(missing.list(0), { status: 404 });
 });
+
+test("GitHub adapter stores pins in docs/pins.json, caches by blob SHA, and ranks pinned search hits first", async () => {
+  const db = new SqliteD1();
+  try {
+    let clock = 0;
+    let pinRevision = 100;
+    const alphaId = idOf(1);
+    const zetaId = idOf(2);
+    const docs = new Map<string, { sha: string; markdown: string }>([
+      [alphaId, { sha: shaOf(1), markdown: "# Alpha needle\nbody" }],
+      [zetaId, { sha: shaOf(2), markdown: "# Zeta\nneedle in body" }],
+    ]);
+    let pinsFile: { sha: string; content: string } | undefined;
+    const calls = { pinBlobs: 0, pinWrites: 0 };
+    const send: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/notebook")) return Response.json({ private: true });
+      if (url.pathname.includes("/git/trees/")) {
+        const tree = [...docs].map(([id, doc]) => ({
+          path: `${id}.md`,
+          type: "blob",
+          sha: doc.sha,
+        }));
+        if (pinsFile) tree.push({ path: "pins.json", type: "blob", sha: pinsFile.sha });
+        return Response.json({ tree });
+      }
+      if (url.pathname === "/graphql") {
+        return answerGraphql(
+          init,
+          (sha) => [...docs.values()].find((doc) => doc.sha === sha)?.markdown ?? null,
+        );
+      }
+      if (url.pathname.includes("/git/blobs/")) {
+        const sha = url.pathname.split("/").at(-1)!;
+        if (pinsFile?.sha === sha) {
+          calls.pinBlobs++;
+          return Response.json({
+            encoding: "base64",
+            content: Buffer.from(pinsFile.content).toString("base64"),
+          });
+        }
+        const doc = [...docs.values()].find((d) => d.sha === sha)!;
+        return Response.json({
+          encoding: "base64",
+          content: Buffer.from(doc.markdown).toString("base64"),
+        });
+      }
+      if (url.pathname.endsWith("/contents/docs/pins.json")) {
+        if (init?.method === "PUT") {
+          calls.pinWrites++;
+          const body = JSON.parse(String(init.body));
+          assert.equal(body.sha, pinsFile?.sha);
+          pinsFile = {
+            sha: shaOf(++pinRevision),
+            content: Buffer.from(body.content, "base64").toString(),
+          };
+          return Response.json({ content: { sha: pinsFile.sha } });
+        }
+        if (!pinsFile) return new Response(null, { status: 404 });
+        return Response.json({
+          sha: pinsFile.sha,
+          encoding: "base64",
+          content: Buffer.from(pinsFile.content).toString("base64"),
+        });
+      }
+      if (url.pathname.includes("/contents/docs/") && init?.method === "DELETE") {
+        const id = url.pathname.split("/").at(-1)!.slice(0, -3);
+        docs.delete(id);
+        return Response.json({ content: null });
+      }
+      return new Response(null, { status: 404 });
+    };
+    const store = github({ ...env, SEARCH_DB: db }, send, () => clock);
+    assert.deepEqual((await store.list(0)).items, [
+      { id: alphaId, title: "Alpha needle" },
+      { id: zetaId, title: "Zeta" },
+    ]);
+    await store.pin(zetaId, true);
+    assert.equal(calls.pinWrites, 1);
+    assert.deepEqual(JSON.parse(pinsFile!.content), [zetaId]);
+    // Write seeded the pin cache, so list/get/search need zero extra pin blob reads.
+    assert.deepEqual((await store.list(0)).items, [
+      { id: alphaId, title: "Alpha needle" },
+      { id: zetaId, title: "Zeta", pinned: true },
+    ]);
+    assert.equal((await store.get(zetaId)).pinned, true);
+    assert.deepEqual(
+      (await store.search("needle")).items.map((item) => [item.id, Boolean(item.pinned)]),
+      [
+        [zetaId, true],
+        [alphaId, false],
+      ],
+    );
+    assert.equal(calls.pinBlobs, 0);
+    // A fresh adapter reads docs/pins.json once by blob SHA and reuses the cached set.
+    const cold = github({ ...env, SEARCH_DB: db }, send, () => clock);
+    assert.equal((await cold.search("needle")).items[0].id, zetaId);
+    assert.equal((await cold.list(0)).items[1].pinned, true);
+    assert.equal(calls.pinBlobs, 1);
+    // External pin edits appear after TREE_TTL.
+    pinsFile = { sha: shaOf(++pinRevision), content: JSON.stringify([alphaId]) };
+    clock += 15_001;
+    assert.equal((await cold.search("needle")).items[0].id, alphaId);
+    assert.equal(calls.pinBlobs, 2);
+    // Deleting a pinned note also removes it from docs/pins.json.
+    await cold.remove(alphaId, shaOf(1));
+    assert.deepEqual(JSON.parse(pinsFile.content), []);
+  } finally {
+    db.close();
+  }
+});

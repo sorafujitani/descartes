@@ -264,3 +264,34 @@ test("a database without the current_docs migration keeps searching with the bou
     db.close();
   }
 });
+
+test("pinned notes rank ahead of unpinned title hits and survive the 50-result limit", async () => {
+  const db = new SqliteD1();
+  try {
+    const index = new SearchIndex(db, credentials);
+    const entries: IndexEntry[] = Array.from({ length: 60 }, (_, n) => ({
+      id: uuid(n),
+      sha: sha(n + 1),
+    }));
+    await index.put(
+      entries.map((entry, n) => ({
+        sha: entry.sha,
+        // Note 59 only matches in the body and sorts last alphabetically.
+        markdown:
+          n === 59 ? "# Zzz\nneedle in body" : `# A${String(n).padStart(2, "0")} needle\nbody ${n}`,
+      })),
+    );
+    const pinnedId = entries[59].id;
+    const found = await index.searchComplete(entries, "needle", [pinnedId]);
+    assert.ok(found);
+    assert.equal(found.length, 50);
+    assert.equal(found[0].id, pinnedId);
+    assert.equal(found[0].pinned, true);
+    assert.equal(found[1].pinned, undefined);
+    const paged = await index.search(entries, "needle", [pinnedId]);
+    assert.equal(paged[0].id, pinnedId);
+    assert.equal(paged[0].pinned, true);
+  } finally {
+    db.close();
+  }
+});

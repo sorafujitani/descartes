@@ -104,6 +104,69 @@ test("selected document opens without waiting for the title index", async () => 
   });
 });
 
+test("delete waits for a pending save and a slow list cannot restore the deleted title", async () => {
+  const list = deferred<Response>();
+  const save = deferred<Response>();
+  const remove = vi.fn(async (_body: RequestInit["body"]) => Response.json({ deleted: true }));
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  localStorage.setItem(
+    "noteList",
+    JSON.stringify({ docs: [{ id: saved.id, title: saved.title }] }),
+  );
+  const api = client("https://app.test", {}, async (url, init) => {
+    if (init?.method === "PUT") return save.promise;
+    if (init?.method === "DELETE") return remove(init.body);
+    return String(url).includes("?cursor=") ? list.promise : Response.json(saved);
+  });
+  try {
+    await mount(createElement(App, { api, initialId: saved.id }));
+    await click("ノートを削除");
+    assert.equal(remove.mock.calls.length, 0);
+    assert.equal(editor().state.doc.toString(), saved.markdown);
+
+    const markdown = "# Edited";
+    await inputDocument(markdown);
+    await saveNow();
+    await inputDocument("# Unsaved");
+    confirm.mockReturnValue(true);
+    await click("ノートを削除");
+    assert.match(confirm.mock.lastCall?.[0] ?? "", /保存されていない変更/);
+    assert.equal(remove.mock.calls.length, 0);
+    const sha = "2".repeat(40);
+    await act(async () => save.resolve(Response.json({ ...saved, markdown, sha })));
+    assert.deepEqual(remove.mock.calls, [[JSON.stringify({ sha })]]);
+    assert.equal(editor().state.doc.toString(), "# ");
+    assert.equal(new URLSearchParams(location.search).has("doc"), false);
+
+    await act(async () =>
+      list.resolve(Response.json({ items: [{ id: saved.id, title: saved.title }], next: null })),
+    );
+    await click("ノート一覧");
+    assert.equal(host.textContent?.includes(saved.title), false);
+    assert.deepEqual(JSON.parse(localStorage.getItem("noteList") ?? "null")?.docs, []);
+    assert.deepEqual(JSON.parse(localStorage.getItem("recentNotes") ?? "null"), []);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
+test("a rejected delete keeps the open note and its draft", async () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const api = client("https://app.test", {}, async (url, init) => {
+    if (init?.method === "DELETE") return Response.json({ error: "Conflict" }, { status: 409 });
+    return Response.json(String(url).includes("?cursor=") ? { items: [], next: null } : saved);
+  });
+  try {
+    await mount(createElement(App, { api, initialId: saved.id }));
+    await inputDocument("# Draft\nUnsaved");
+    await click("ノートを削除");
+    assert.equal(editor().state.doc.toString(), "# Draft\nUnsaved");
+    assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Conflict/);
+  } finally {
+    confirm.mockRestore();
+  }
+});
+
 test("checking a task stays on the note and saves without a mode switch", async () => {
   const requests: Request[] = [];
   const api = client("https://app.test", {}, async (url, init) => {
@@ -540,4 +603,119 @@ test("the touch toolbar nests and un-nests the list item at the caret and keeps 
   });
   await click("インデント");
   assert.equal(editor().state.doc.toString(), "# Draft\n- a\n- b");
+});
+
+test("pinning puts the note at the top of the switcher, title search, and full-text search", async () => {
+  const alpha: Document = {
+    id: "00000000-0000-0000-0000-000000000011",
+    title: "Alpha note",
+    markdown: "# Alpha note\nshared",
+    sha: "1".repeat(40),
+  };
+  const zeta: Document = {
+    id: "00000000-0000-0000-0000-000000000012",
+    title: "Zeta note",
+    markdown: "# Zeta note\nshared",
+    sha: "2".repeat(40),
+  };
+  let pinned = false;
+  const pinCalls: { path: string; body: string }[] = [];
+  const api = client("https://app.test", {}, async (url, init) => {
+    const parsed = new URL(String(url));
+    if (init?.method === "PUT" && parsed.pathname.endsWith("/pin")) {
+      const body = String(init.body);
+      pinCalls.push({ path: parsed.pathname, body });
+      pinned = Boolean(JSON.parse(body).pinned);
+      return Response.json({ id: zeta.id, pinned });
+    }
+    if (parsed.pathname === "/api/docs") {
+      return Response.json({
+        items: [
+          { id: alpha.id, title: alpha.title },
+          { id: zeta.id, title: zeta.title, ...(pinned ? { pinned: true } : {}) },
+        ],
+        next: null,
+      });
+    }
+    if (parsed.pathname === "/api/search") {
+      return Response.json({
+        items: [
+          { id: alpha.id, title: alpha.title, snippet: "shared", rank: 0 },
+          {
+            id: zeta.id,
+            title: zeta.title,
+            snippet: "shared",
+            rank: 1,
+            ...(pinned ? { pinned: true } : {}),
+          },
+        ],
+        next: null,
+      });
+    }
+    return Response.json(
+      parsed.pathname.endsWith(alpha.id) ? alpha : { ...zeta, ...(pinned ? { pinned: true } : {}) },
+    );
+  });
+  await mount(createElement(App, { api, initialId: zeta.id }));
+  await click("ノートをピン留め");
+  assert.deepEqual(pinCalls, [
+    { path: `/api/docs/${zeta.id}/pin`, body: JSON.stringify({ pinned: true }) },
+  ]);
+  assert.equal(button("ピン留めを解除").getAttribute("aria-pressed"), "true");
+
+  await click("ノート一覧");
+  const palette = host.querySelector(".palette")!;
+  assert.match(palette.textContent!, /ピン留め/);
+  const initialButtons = [...palette.querySelectorAll<HTMLButtonElement>(".palette-list button")];
+  assert.deepEqual(
+    initialButtons.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+
+  // Title search ranks the pinned note first even though Alpha comes alphabetically earlier.
+  const search = palette.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await input(search, "note");
+  const titleButtons = [...palette.querySelectorAll<HTMLButtonElement>(".palette-list button")];
+  assert.deepEqual(
+    titleButtons.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+
+  // Full-text search also ranks the pinned note first even with a lower match rank.
+  vi.useFakeTimers();
+  await act(async () => {
+    palette.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  });
+  await input(search, "shared");
+  await advance(250);
+  const fullTextTitles = [...palette.querySelectorAll<HTMLElement>(".palette-list .palette-title")];
+  assert.deepEqual(
+    fullTextTitles.map((node) => node.textContent),
+    ["Zeta note", "Alpha note"],
+  );
+  vi.useRealTimers();
+
+  // Unpinning restores normal full-text rank and removes the ピン留め section.
+  await act(async () => {
+    palette.dispatchEvent(new Event("close"));
+  });
+  await click("ピン留めを解除");
+  assert.equal(pinned, false);
+  await click("ノート一覧");
+  vi.useFakeTimers();
+  await input(search, "shared");
+  await advance(250);
+  const unpinnedFullTextTitles = [
+    ...palette.querySelectorAll<HTMLElement>(".palette-list .palette-title"),
+  ];
+  assert.deepEqual(
+    unpinnedFullTextTitles.map((node) => node.textContent),
+    ["Alpha note", "Zeta note"],
+  );
+  vi.useRealTimers();
+  await act(async () => {
+    palette.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  });
+  await input(search, "");
+  assert.equal(palette.textContent!.includes("ピン留め"), false);
 });

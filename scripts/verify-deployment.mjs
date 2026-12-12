@@ -34,9 +34,10 @@ const headers = {
   "CF-Access-Client-Secret": credentials.client_secret,
 };
 const report = [];
-async function request(path) {
+async function request(path, init = {}) {
   return fetch(new URL(path, origin), {
-    headers,
+    ...init,
+    headers: { ...headers, ...init.headers },
     redirect: "manual",
     signal: AbortSignal.timeout(20_000),
   });
@@ -109,6 +110,30 @@ for (;;) {
   cursor = page.next;
 }
 await get("/api/search?q=" + encodeURIComponent(query), "search-indexed");
+
+// A fresh ID and no SHA: only the route's validation runs, never a repository write.
+const deletion = await request("/api/docs/" + crypto.randomUUID(), {
+  method: "DELETE",
+  headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+  body: "{}",
+});
+const rejection = deletion.status === 400 ? await deletion.json().catch(() => null) : null;
+if (rejection?.error !== "Missing version.") {
+  throw new Error(`Delete validation unavailable (HTTP ${deletion.status}).`);
+}
+report.push({ operation: "delete-validation", status: deletion.status });
+
+const pin = await request("/api/docs/" + crypto.randomUUID() + "/pin", {
+  method: "PUT",
+  headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+  body: "{}",
+});
+const pinRejection = pin.status === 400 ? await pin.json().catch(() => null) : null;
+if (pinRejection?.error !== "Invalid pin state.") {
+  throw new Error(`Pin validation unavailable (HTTP ${pin.status}).`);
+}
+report.push({ operation: "pin-validation", status: pin.status });
+
 const unauthenticated = await fetch(new URL("/api/docs", origin), {
   redirect: "manual",
   signal: AbortSignal.timeout(20_000),

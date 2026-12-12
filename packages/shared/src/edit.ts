@@ -2,7 +2,7 @@ export type Span = { start: number; end: number };
 export const shortcutHelp = [
   ["⌘N", "新規ノート"],
   ["⌘S", "保存"],
-  ["⌘P", "ノートを切り替える（最近使ったノートが先頭）"],
+  ["⌘P", "ノートを切り替える（ピン留め・最近使ったノートが先頭）"],
   ["⌘E", "インラインコード"],
   ["⌘F、⌘G / ⌘⇧G", "本文検索、次 / 前の一致"],
   ["⌘⌥[ / ⌘⌥]", "前 / 次の見出し"],
@@ -599,6 +599,34 @@ export function linkAt(line: string, offset: number) {
   }
 }
 /** Whether a run of `run` delimiter characters contains `delimiter` (** in ***, * in ***). */
+/**
+ * A selection on one line that starts in its list, quote or heading marker starts after it,
+ * so formatting never wraps the marker (~~- item~~ would no longer be a list item).
+ */
+function withoutLineMarker(text: string, span: Span): Span {
+  const { start, stop, line } = lineAt(text, span.start);
+  if (span.end > stop) return span;
+  const marker = listLine(line)?.length ?? /^#{1,6}[ \t]+/.exec(line)?.[0].length ?? 0;
+  const content = start + marker;
+  return span.start < content && span.end > content ? { start: content, end: span.end } : span;
+}
+const formatPatterns: Record<string, RegExp> = {
+  "~~": /~~(?=[^~\s])(?:[^~]|~(?!~))*?[^~\s]~~/g,
+  "**": /\*\*(?=[^*\s])(?:[^*]|\*(?!\*))*?[^*\s]\*\*/g,
+  "*": /(?<![*\\])\*(?=[^*\s])[^*]*?[^*\s\\]\*(?!\*)/g,
+  "`": /`[^`]+`/g,
+};
+/** The formatted text on the selection's line that contains the whole selection. */
+function enclosingFormat(text: string, span: Span, delimiter: string): Span | undefined {
+  const pattern = formatPatterns[delimiter];
+  const { start, stop, line } = lineAt(text, span.start);
+  if (!pattern || span.end > stop || fenced(text, start, line)) return;
+  for (const match of line.matchAll(pattern)) {
+    const from = start + match.index;
+    const to = from + match[0].length;
+    if (from <= span.start && span.end <= to) return { start: from, end: to };
+  }
+}
 function formatted(run: number, delimiter: string) {
   if (delimiter === "**") return run === 2 || run === 3;
   if (delimiter === "*") return run === 1 || run === 3;
@@ -610,9 +638,10 @@ function formatted(run: number, delimiter: string) {
  */
 export function wrapSelection(
   text: string,
-  span: Span,
+  selection: Span,
   delimiter: string,
 ): Span & { text: string } {
+  let span = selection;
   const mark = delimiter[0];
   const count = (from: number, step: number) => {
     let run = 0;
@@ -639,8 +668,27 @@ export function wrapSelection(
       start: span.start,
       end: span.end - 2 * d,
     };
+  span = withoutLineMarker(text, span);
+  // Inside formatted text, or a whole line that is: ~~a[b]c~~ → abc.
+  const around = enclosingFormat(text, span, delimiter);
+  if (around) {
+    const close = around.end - d;
+    const map = (at: number) =>
+      at - Math.min(Math.max(at - around.start, 0), d) - Math.min(Math.max(at - close, 0), d);
+    return {
+      text:
+        text.slice(0, around.start) + text.slice(around.start + d, close) + text.slice(around.end),
+      start: map(span.start),
+      end: map(span.end),
+    };
+  }
   return {
-    text: text.slice(0, span.start) + delimiter + selected + delimiter + text.slice(span.end),
+    text:
+      text.slice(0, span.start) +
+      delimiter +
+      text.slice(span.start, span.end) +
+      delimiter +
+      text.slice(span.end),
     start: span.start + d,
     end: span.end + d,
   };

@@ -90,6 +90,67 @@ final class NotebookTests: XCTestCase {
     XCTAssertEqual(editor.book.text, "# T\n![スクリーンショット](" + path + ")")
   }
 
+  @MainActor func testWorkerDeleteConfirmsAndRejectsStaleVersions() async throws {
+    try XCTSkipUnless(ProcessInfo.processInfo.environment["DESCARTES_TEST_DEMO"] == "1")
+    let listFile = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+      .appending(path: "titles.json")
+    defer { try? FileManager.default.removeItem(at: listFile.deletingLastPathComponent()) }
+    let book = Notebook(demo: true, listFile: listFile)
+    book.timing.idle = .seconds(60)
+    let api = try API(demo: true)
+    func settle() async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while book.busy || book.refreshing {
+        guard ContinuousClock.now < deadline else { return XCTFail("Timed out") }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+    }
+    let original = "# Delete test \(UUID())"
+    book.text = original
+    let saved = await book.flush()
+    XCTAssertTrue(saved)
+    let document = try XCTUnwrap(book.base)
+    book.refreshList()
+    try await settle()
+    XCTAssertTrue(book.items.contains { $0.id == document.id })
+
+    book.text += "\nlocal draft"
+    let draft = book.text
+    await book.deleteCurrent { shown, dirty in
+      XCTAssertEqual(shown.title, document.title)
+      XCTAssertTrue(dirty)
+      return false
+    }
+    XCTAssertEqual(book.text, draft)
+    let afterCancel = try await api.get(document.id)
+    XCTAssertEqual(afterCancel.sha, document.sha)
+
+    let remote = try await api.save(original + "\nremote edit", base: document)
+    await book.deleteCurrent { _, _ in true }
+    XCTAssertEqual(book.text, draft)
+    XCTAssertTrue(book.paused)
+    XCTAssertTrue(book.message.contains("更新されています"))
+    let afterConflict = try await api.get(document.id)
+    XCTAssertEqual(afterConflict.sha, remote.sha)
+
+    book.text = original
+    book.open(document.id)
+    try await settle()
+    XCTAssertEqual(book.base?.sha, remote.sha)
+    await book.deleteCurrent { _, _ in true }
+    XCTAssertNil(book.base)
+    XCTAssertEqual(book.text, "# ")
+    XCTAssertFalse(book.items.contains { $0.id == document.id })
+    let cached = try JSONDecoder().decode(TitleList.self, from: Data(contentsOf: listFile))
+    XCTAssertFalse(cached.items.contains { $0.id == document.id })
+    do {
+      _ = try await api.get(document.id)
+      XCTFail("Expected the note to be gone")
+    } catch let problem as Problem {
+      XCTAssertEqual(problem.status, 404)
+    }
+  }
+
   func testWorkerRoundTrip() async throws {
     try XCTSkipUnless(
       ProcessInfo.processInfo.environment["DESCARTES_TEST_DEMO"] == "1",
@@ -121,5 +182,27 @@ final class NotebookTests: XCTestCase {
     } catch {
       XCTAssertTrue(error.localizedDescription.contains("競合"))
     }
+  }
+
+  func testWorkerPinRoundTrip() async throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.environment["DESCARTES_TEST_DEMO"] == "1",
+      "Requires local in-memory Worker on port 8788.")
+    let api = try API(demo: true)
+    let first = try await api.save("# Alpha pin \(UUID())", base: nil)
+    let second = try await api.save("# Zeta pin \(UUID())", base: nil)
+    let pinned = try await api.pin(second.id, pinned: true)
+    XCTAssertTrue(pinned)
+    let listResponse = try await api.list()
+    let listed = try XCTUnwrap(listResponse)
+    let zetaIndex = try XCTUnwrap(listed.items.firstIndex(where: { $0.id == second.id }))
+    let alphaIndex = try XCTUnwrap(listed.items.firstIndex(where: { $0.id == first.id }))
+    XCTAssertLessThan(zetaIndex, alphaIndex)
+    XCTAssertTrue(listed.items[zetaIndex].pinned)
+    XCTAssertFalse(listed.items[alphaIndex].pinned)
+    let fetched = try await api.get(second.id)
+    XCTAssertTrue(fetched.pinned)
+    let unpinned = try await api.pin(second.id, pinned: false)
+    XCTAssertFalse(unpinned)
   }
 }
