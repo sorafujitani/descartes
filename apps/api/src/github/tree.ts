@@ -1,8 +1,8 @@
 import { uuid } from "@descartes/shared";
-import { HttpError, fail } from "./repository.ts";
-import type { GitHubCall } from "./github-http.ts";
-import type { IndexEntry, TreeSnapshot } from "./search-index.ts";
-import { SingleFlight } from "./single-flight.ts";
+import { HttpError, fail } from "../repository.ts";
+import type { GitHubCall } from "./client.ts";
+import type { IndexEntry, TreeSnapshot } from "../search-index.ts";
+import { SingleFlight } from "../single-flight.ts";
 
 /** A document of the current tree; `size` is the blob size in bytes when GitHub reports it. */
 export type Entry = IndexEntry;

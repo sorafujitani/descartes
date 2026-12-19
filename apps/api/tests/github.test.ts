@@ -1,11 +1,11 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { github, type Env, type NotebookStorage } from "../apps/api/src/github.ts";
-import { answerGraphql, blobLookups, route } from "./support.ts";
+import { github, type NotebookStorage } from "../src/github.ts";
+import { answerGraphql, blobLookups, route, requestUrl, requestJson } from "./support.ts";
 import { SqliteStorage } from "./sqlite.ts";
 
-const env: Env = {
+const env = {
   GITHUB_REPOSITORY: "u/notebook",
   GITHUB_BRANCH: "notes/main",
   GITHUB_TOKEN: "test",
@@ -47,7 +47,7 @@ function fixture(
   const bySha = (sha: string) => [...docs.values()].find((doc) => doc.sha === sha);
   const githubRequests = () => calls.metadata + calls.tree + calls.blob + calls.graphql;
   const send: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
+    const url = new URL(requestUrl(input));
     assert.equal(init?.redirect, "manual");
     if (url.pathname === "/graphql") {
       calls.graphql++;
@@ -110,7 +110,7 @@ function fixture(
     const id = url.pathname.split("/").at(-1)!.slice(0, -3);
     if (init?.method === "PUT") {
       calls.write++;
-      const data = JSON.parse(String(init.body));
+      const data = requestJson(init);
       assert.equal(data.branch, "notes/main");
       if (data.sha !== docs.get(id)?.sha) return new Response(null, { status: 409 });
       const sha = shaOf(10_000 + ++revision);
@@ -392,8 +392,8 @@ test("a tree request started before a save cannot repopulate the invalidated sna
   let trees = 0;
   const store = github(env, async (input, init) => {
     if (init?.method === "PUT") return Response.json({ content: { sha: shaOf(2) } });
-    if (String(input).endsWith("/graphql")) return answerGraphql(init, () => "# Old");
-    if (String(input).includes("/git/trees/")) {
+    if (requestUrl(input).endsWith("/graphql")) return answerGraphql(init, () => "# Old");
+    if (requestUrl(input).includes("/git/trees/")) {
       if (++trees === 1) return old;
       return Response.json({ tree: [{ path: `${idOf(1)}.md`, sha: shaOf(2), type: "blob" }] });
     }
@@ -527,7 +527,7 @@ test("branch writes are serialized and a failed write does not stop the queue", 
 test("only the docs subtree is listed, so assets and other entries are never returned", async () => {
   const requested: string[] = [];
   const store = github(env, async (input, init) => {
-    const url = new URL(String(input));
+    const url = new URL(requestUrl(input));
     if (url.pathname === "/graphql") return answerGraphql(init, () => "# Title");
     if (url.pathname.includes("/git/trees/")) {
       requested.push(url.pathname + url.search);
@@ -555,7 +555,7 @@ test("only the docs subtree is listed, so assets and other entries are never ret
 test("a branch without docs/ is an empty notebook, but a missing branch still fails", async () => {
   const requested: string[] = [];
   const store = github(env, async (input) => {
-    const path = new URL(String(input)).pathname;
+    const path = new URL(requestUrl(input)).pathname;
     requested.push(path);
     if (path.endsWith("%3Adocs")) return new Response(null, { status: 404 });
     return Response.json({ tree: [{ path: "assets", sha: shaOf(1), type: "tree" }] });
@@ -611,7 +611,7 @@ test("a tree read started before a save never stores its snapshot", async () => 
     );
   const send: typeof fetch = async (input, init) => {
     if (init?.method === "PUT") return Response.json({ content: { sha: shaOf(2) } });
-    if (String(input).endsWith("/graphql"))
+    if (requestUrl(input).endsWith("/graphql"))
       return answerGraphql(init, (sha) => (sha === shaOf(1) ? "# Old" : "# New"));
     conditions.push(new Headers(init?.headers).get("If-None-Match"));
     if (conditions.length === 1) return listing(shaOf(1));
@@ -679,7 +679,7 @@ test("GitHub adapter stores pins in docs/pins.json, caches by blob SHA, and rank
     let pinsFile: { sha: string; content: string } | undefined;
     const calls = { pinBlobs: 0, pinWrites: 0 };
     const send: typeof fetch = async (input, init) => {
-      const url = new URL(String(input));
+      const url = new URL(requestUrl(input));
       if (url.pathname.endsWith("/notebook")) return Response.json({ private: true });
       if (url.pathname.includes("/git/trees/")) {
         const tree = [...docs].map(([id, doc]) => ({
@@ -714,7 +714,7 @@ test("GitHub adapter stores pins in docs/pins.json, caches by blob SHA, and rank
       if (url.pathname.endsWith("/contents/docs/pins.json")) {
         if (init?.method === "PUT") {
           calls.pinWrites++;
-          const body = JSON.parse(String(init.body));
+          const body = requestJson(init);
           assert.equal(body.sha, pinsFile?.sha);
           pinsFile = {
             sha: shaOf(++pinRevision),
@@ -774,4 +774,17 @@ test("GitHub adapter stores pins in docs/pins.json, caches by blob SHA, and rank
   } finally {
     storage.close();
   }
+});
+
+test("a write without a valid GitHub version never publishes an unconfirmed note", async () => {
+  let treeReads = 0;
+  const store = github(env, async (_input, init) => {
+    if (init?.method === "PUT") return Response.json({ content: { sha: "invalid" } });
+    treeReads++;
+    return Response.json({ tree: [] });
+  });
+  await store.list(0);
+  await assert.rejects(store.save(idOf(0), "# Draft"), { status: 502 });
+  assert.deepEqual(await store.list(0), { items: [], next: null });
+  assert.equal(treeReads, 2);
 });

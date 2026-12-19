@@ -1,4 +1,4 @@
-import { fail } from "./repository.ts";
+import { fail } from "../repository.ts";
 
 export type GitHubRequest = (url: string, init?: RequestInit, raw?: boolean) => Promise<Response>;
 export type GitHubCall = (path: string, init?: RequestInit, raw?: boolean) => Promise<Response>;
@@ -13,17 +13,16 @@ export function githubHttp(
 ): { request: GitHubRequest; call: GitHubCall } {
   const root = "https://api.github.com/repos/" + env.GITHUB_REPOSITORY;
   const request: GitHubRequest = async (url, init, raw = false) => {
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", "Bearer " + env.GITHUB_TOKEN);
+    headers.set("Accept", raw ? "application/vnd.github.raw+json" : "application/vnd.github+json");
+    headers.set("User-Agent", "descartes");
+    headers.set("Content-Type", "application/json");
     const res = await send(url, {
       ...init,
       redirect: "manual",
       signal: init?.signal ?? AbortSignal.timeout(15_000),
-      headers: {
-        Authorization: "Bearer " + env.GITHUB_TOKEN,
-        Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
-        "User-Agent": "descartes",
-        "Content-Type": "application/json",
-        ...init?.headers,
-      },
+      headers,
     });
     if (init?.method === "DELETE" && (res.status === 409 || res.status === 422))
       fail(409, "ノートが更新されています。開き直してから削除してください。");
@@ -76,7 +75,26 @@ export async function graphqlBlobs(
   });
 }
 
-export function base64(bytes: Uint8Array) {
+/** Publish a new version to local caches only after GitHub confirms its blob SHA. */
+export async function putContent(
+  call: GitHubCall,
+  branch: string,
+  path: string,
+  message: string,
+  bytes: Uint8Array,
+  sha?: string,
+): Promise<string> {
+  const response = await call("/contents/" + path, {
+    method: "PUT",
+    body: JSON.stringify({ message, branch, content: base64(bytes), sha }),
+  });
+  const version: unknown = (await response.json())?.content?.sha;
+  if (typeof version !== "string" || !/^[a-f0-9]{40}$/.test(version))
+    fail(502, "GitHub did not confirm the file version.");
+  return version;
+}
+
+function base64(bytes: Uint8Array) {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 8192)
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));

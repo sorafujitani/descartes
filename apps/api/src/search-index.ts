@@ -336,7 +336,7 @@ export class SearchIndex {
     const { kind, params: tree } = this.source(entries);
     // Trigrams need three characters; shorter terms are matched by instr() alone.
     const long = this.fts
-      ? terms.filter((term) => [...term].length >= 3 && !term.includes("\0"))
+      ? terms.filter((term) => Array.from(term).length >= 3 && !term.includes("\0"))
       : [];
     const params: unknown[] = [
       JSON.stringify(terms),

@@ -41,10 +41,10 @@ export async function body(req: Request, limit: number) {
   }
   return bytes;
 }
-export async function jsonBody(req: Request, limit: number) {
+export async function jsonBody(req: Request, limit: number): Promise<unknown> {
   const bytes = await body(req, limit);
   try {
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     fail(400, "Invalid JSON.");
   }

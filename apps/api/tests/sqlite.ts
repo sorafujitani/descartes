@@ -1,5 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import type { IndexStorage } from "../apps/api/src/search-index.ts";
+import type { IndexStorage } from "../src/search-index.ts";
 
 /**
  * Durable Object SQL storage stand-in on node:sqlite (with FTS5 trigram), so tests exercise the

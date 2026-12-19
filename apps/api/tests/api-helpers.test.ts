@@ -1,8 +1,8 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { mapConcurrent, semaphore } from "../apps/api/src/concurrency.ts";
-import { Lru } from "../apps/api/src/lru.ts";
-import { SingleFlight } from "../apps/api/src/single-flight.ts";
+import { mapConcurrent, semaphore } from "../src/concurrency.ts";
+import { Lru } from "../src/lru.ts";
+import { SingleFlight } from "../src/single-flight.ts";
 
 test("Lru evicts by count and weight; get keeps order, touch refreshes it", () => {
   const byCount = new Lru<string, number>(2);

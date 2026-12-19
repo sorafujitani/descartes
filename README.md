@@ -90,6 +90,8 @@ Use the notebook URL without a path. Run `chmod 600 ~/.config/descartes/desktop-
 
 ## Development
 
+See the [API contributor guide](apps/api/README.md) for an API-only setup, the HTTP contract and how to test changes without credentials.
+
 | Path                                 | Code                                         |
 | ------------------------------------ | -------------------------------------------- |
 | [`apps/web`](apps/web)               | Web app and shared editor                    |
@@ -99,6 +101,7 @@ Use the notebook URL without a path. Run `chmod 600 ~/.config/descartes/desktop-
 
 | Command                | Purpose                                                                          |
 | ---------------------- | -------------------------------------------------------------------------------- |
+| `pnpm check:api`       | Check API types, formatting and lint, then run the API tests                     |
 | `pnpm check`           | Check types, formatting, and lint                                                |
 | `pnpm test`            | Run unit and integration tests                                                   |
 | `pnpm storybook`       | Explore the UI with sample data                                                  |

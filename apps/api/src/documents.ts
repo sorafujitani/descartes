@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { defineHandler, type DefineHandler } from "hono/handler";
 import { titleOf, uuid } from "@descartes/shared";
 import type { ApiEnv } from "./api-middleware.ts";
-import { body, jsonBody, privateHeaders } from "./http.ts";
+import { jsonBody, privateHeaders } from "./http.ts";
 import { fail } from "./repository.ts";
 
 const validId = new RegExp("^" + uuid + "$");
@@ -23,17 +23,22 @@ function documentId(id: string) {
   return id;
 }
 
+function versionOf(data: unknown) {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !("sha" in data) ||
+    typeof data.sha !== "string" ||
+    !validSha.test(data.sha)
+  )
+    fail(400, "Missing version.");
+  return data.sha;
+}
+
 async function save(c: Context<ApiEnv>, id?: string) {
   return c.get("metrics").measure("save", async () => {
     if (id) documentId(id);
-    const bytes = await body(c.req.raw, 768 * 1024);
-    let data: unknown;
-    try {
-      data = JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      fail(400, "Invalid JSON.");
-    }
-
+    const data = await jsonBody(c.req.raw, 768 * 1024);
     if (
       !data ||
       typeof data !== "object" ||
@@ -43,12 +48,7 @@ async function save(c: Context<ApiEnv>, id?: string) {
     )
       fail(400, "1行目に「# タイトル」を入力してください。");
 
-    let sha: string | undefined;
-    if (id) {
-      if (!("sha" in data) || typeof data.sha !== "string" || !validSha.test(data.sha))
-        fail(400, "Missing version.");
-      sha = data.sha;
-    }
+    const sha = id ? versionOf(data) : undefined;
     const doc = await c.get("store").save(id ?? crypto.randomUUID(), data.markdown, sha);
     return c.json(doc, id ? 200 : 201);
   });
@@ -112,18 +112,16 @@ documents.put(
       typeof data.pinned !== "boolean"
     )
       fail(400, "Invalid pin state.");
-    return c.get("metrics").measure("pin", () => c.get("store").pin(id, data.pinned));
+    const { pinned } = data;
+    return c.get("metrics").measure("pin", () => c.get("store").pin(id, pinned));
   }),
 );
 documents.delete(
   documentPath,
   defineDocumentHandler(async (c: Context<ApiEnv, typeof documentPath>) => {
     const id = documentId(c.req.param("id"));
-    const data = await jsonBody(c.req.raw, 256);
-    if (!data || typeof data !== "object" || !("sha" in data) || typeof data.sha !== "string")
-      fail(400, "Missing version.");
-    if (!validSha.test(data.sha)) fail(400, "Missing version.");
-    await c.get("metrics").measure("delete", () => c.get("store").remove(id, data.sha));
+    const sha = versionOf(await jsonBody(c.req.raw, 256));
+    await c.get("metrics").measure("delete", () => c.get("store").remove(id, sha));
     return c.json({ deleted: true });
   }),
 );

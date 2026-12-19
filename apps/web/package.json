@@ -35,7 +35,6 @@
     "@vitest/browser-playwright": "5.1.0",
     "cf": "1.0.0-rc.2",
     "jsdom": "31.0.1",
-    "miniflare": "5.20261119.0-beta",
     "playwright": "1.65.1",
     "storybook": "10.6.8",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8000",

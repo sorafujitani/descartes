@@ -1,8 +1,8 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import demo, { memoryStore } from "../apps/api/dev/demo.ts";
-import { body } from "../apps/api/src/http.ts";
-import { HttpError } from "../apps/api/src/repository.ts";
+import demo, { memoryStore } from "../dev/demo.ts";
+import { body } from "../src/http.ts";
+import { HttpError } from "../src/repository.ts";
 import { route } from "./support.ts";
 
 const request = (path: string, init?: RequestInit) =>
@@ -195,4 +195,21 @@ test("reads overlap the privacy check but never answer before it passes; writes 
   assert.equal((await write).status, 201);
   // Reads may reuse a recent confirmation; writes must always ask GitHub again.
   assert.deepEqual(freshness, [false, true]);
+});
+
+test("malformed UTF-8 is rejected instead of silently changing the note", async () => {
+  const store = memoryStore();
+  const bytes = new TextEncoder().encode(JSON.stringify({ markdown: "# A" }));
+  bytes[bytes.indexOf(65)] = 0xff;
+  const response = await route(
+    request("docs", {
+      method: "POST",
+      body: bytes,
+      headers: { "X-Descartes-Write": "1" },
+    }),
+    store,
+  );
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "Invalid JSON." });
+  assert.deepEqual((await store.list(0)).items, []);
 });

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { github, type Env, type GitHubRepository } from "./github.ts";
+import { github, type GitHubEnv, type GitHubRepository } from "./github.ts";
+import type { AccessEnv } from "./auth.ts";
 import { fail, HttpError } from "./repository.ts";
 
 /**
@@ -9,7 +10,7 @@ import { fail, HttpError } from "./repository.ts";
  * The object's SQLite storage holds the search index, the tree snapshot and the last complete
  * warm across evictions.
  */
-export class Notebook extends DurableObject<Env> implements GitHubRepository {
+export class Notebook extends DurableObject<GitHubEnv> implements GitHubRepository {
   #store?: GitHubRepository;
   get #repository() {
     return (this.#store ??= github(this.env, fetch, Date.now, this.ctx.storage));
@@ -52,11 +53,11 @@ export interface NotebookNamespace {
   idFromName(name: string): NotebookId;
   get(id: NotebookId): GitHubRepository;
 }
-export type WorkerEnv = Env & { NOTEBOOK?: NotebookNamespace };
+export type WorkerEnv = GitHubEnv & AccessEnv & { NOTEBOOK?: NotebookNamespace };
 
 // Credentials are part of the scope so token rotation never reuses an old object,
 // but only a digest reaches the object name.
-async function scopeOf(env: Env) {
+async function scopeOf(env: GitHubEnv) {
   const scope = JSON.stringify([env.GITHUB_REPOSITORY, env.GITHUB_BRANCH, env.GITHUB_TOKEN]);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scope));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -67,9 +68,11 @@ async function relay<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (error) {
-    const status = (error as { status?: unknown } | null)?.status;
-    if (typeof status === "number" && status >= 400 && status <= 599)
-      throw new HttpError(status, (error as Error).message);
+    if (error instanceof Error && error.name === HttpError.rpcName && "status" in error) {
+      const { status } = error;
+      if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599)
+        throw new HttpError(status, error.message);
+    }
     throw error;
   }
 }

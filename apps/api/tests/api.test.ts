@@ -3,13 +3,12 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
-import worker from "../apps/api/src/index.ts";
-import { answerGraphql, route } from "./support.ts";
-import { github, type Env } from "../apps/api/src/github.ts";
-import { memoryStore } from "../apps/api/dev/demo.ts";
-import { fail } from "../apps/api/src/repository.ts";
-const env: Env = {
+import worker from "../src/index.ts";
+import { answerGraphql, route, requestUrl, requestJson } from "./support.ts";
+import { github } from "../src/github.ts";
+import { memoryStore } from "../dev/demo.ts";
+import { fail } from "../src/repository.ts";
+const env = {
   GITHUB_REPOSITORY: "u/repo",
   GITHUB_BRANCH: "main",
   GITHUB_TOKEN: "fixture",
@@ -146,10 +145,14 @@ test("pin requires a valid boolean, same-origin write, updates list ETag, and ra
   );
 });
 test("private screenshot round trip and input boundaries", async () => {
-  const store = memoryStore(),
-    png = new Uint8Array(
-      await readFile(new URL("../apps/web/public/icon-192.png", import.meta.url)),
-    );
+  const store = memoryStore();
+  // A one-pixel PNG, independent of the web app's artwork.
+  const png = new Uint8Array(
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  );
   const uploaded = await (await route(req("assets", "POST", png), store)).json();
   const image = await route(req(uploaded.path.slice(3)), store);
   assert.equal(image.headers.get("Content-Type"), "image/png");
@@ -186,7 +189,7 @@ test("GitHub adapter writes UTF-8 to the specified branch and forwards the read 
     markdown = "# 文書\n";
   const store = github(env, async (url, init) => {
     assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fixture");
-    const path = new URL(String(url)).pathname;
+    const path = new URL(requestUrl(url)).pathname;
     if (path.endsWith("/repo")) return Response.json({ private: true });
     if (path.includes("/git/trees/"))
       return Response.json({ tree: [{ path: id + ".md", sha, type: "blob" }] });
@@ -196,7 +199,7 @@ test("GitHub adapter writes UTF-8 to the specified branch and forwards the read 
     }
     assert.ok(path.endsWith("/contents/docs/" + id + ".md"));
     if (init?.method === "PUT") {
-      const body = JSON.parse(String(init.body));
+      const body = requestJson(init);
       assert.equal(body.branch, "main");
       assert.equal(body.sha, sha);
       assert.equal(Buffer.from(body.content, "base64").toString(), markdown);
@@ -225,14 +228,14 @@ test("GitHub deletion serializes with saves and invalidates the cached tree", as
   let treeReads = 0;
   const contents = "/repos/u/repo/contents/docs/" + id + ".md";
   const store = github({ ...env, GITHUB_BRANCH: "branch" }, async (url, init) => {
-    const path = new URL(String(url)).pathname;
+    const path = new URL(requestUrl(url)).pathname;
     if (path.includes("/git/trees/")) {
       treeReads++;
       return Response.json({ tree: deleted ? [] : [{ path: id + ".md", sha, type: "blob" }] });
     }
     if (path === "/graphql") return answerGraphql(init, () => "# Hello");
     assert.equal(path, contents);
-    const data = JSON.parse(String(init?.body));
+    const data = requestJson(init);
     if (init?.method === "PUT") {
       await saving;
       return Response.json({ content: { sha } });

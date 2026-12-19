@@ -23,6 +23,8 @@
     "apps/web/*.ts",
     "apps/web/.storybook",
     "apps/api/src",
+    "apps/api/dev",
+    "apps/api/tests",
     "packages/shared/src",
     "tests"
   ]

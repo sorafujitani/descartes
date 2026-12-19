@@ -15,6 +15,10 @@ export interface Repository {
 }
 
 export class HttpError extends Error {
+  // Workers RPC preserves own fields but drops the custom prototype.
+  static readonly rpcName = "DescartesHttpError";
+  readonly name = HttpError.rpcName;
+
   constructor(
     public status: number,
     message: string,

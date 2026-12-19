@@ -1,8 +1,8 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { RequestMetrics, type RequestReport } from "../apps/api/src/metrics.ts";
-import { createApi } from "../apps/api/src/routes.ts";
-import { memoryStore } from "../apps/api/dev/demo.ts";
+import { RequestMetrics, type RequestReport } from "../src/metrics.ts";
+import { createApi } from "../src/routes.ts";
+import { memoryStore } from "../dev/demo.ts";
 
 test("metrics measure failures too and expose bounded Server-Timing values", async () => {
   let clock = 10;

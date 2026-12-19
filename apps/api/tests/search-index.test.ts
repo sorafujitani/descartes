@@ -1,7 +1,7 @@
 import { test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { INDEX_DOC_BYTES, SearchIndex, type IndexEntry } from "../apps/api/src/search-index.ts";
-import { matchDocument, searchTerms, titleOf } from "../packages/shared/src/index.ts";
+import { INDEX_DOC_BYTES, SearchIndex, type IndexEntry } from "../src/search-index.ts";
+import { matchDocument, searchTerms, titleOf } from "@descartes/shared";
 import { SqliteStorage } from "./sqlite.ts";
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const uuid = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;

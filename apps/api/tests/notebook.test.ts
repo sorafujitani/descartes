@@ -6,10 +6,10 @@ import {
   type NotebookId,
   type NotebookNamespace,
   type WorkerEnv,
-} from "../apps/api/src/notebook.ts";
-import worker from "../apps/api/src/index.ts";
-import { createApi } from "../apps/api/src/routes.ts";
-import { answerGraphql, blobLookups } from "./support.ts";
+} from "../src/notebook.ts";
+import worker from "../src/index.ts";
+import { createApi } from "../src/routes.ts";
+import { answerGraphql, blobLookups, requestUrl, requestJson } from "./support.ts";
 import { SqliteStorage } from "./sqlite.ts";
 
 const id = "00000000-0000-0000-0000-000000000001";
@@ -75,7 +75,7 @@ function githubFetch() {
   let deleted = false;
   let pinsFile: { sha: string; content: string } | undefined;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const path = new URL(String(input)).pathname;
+    const path = new URL(requestUrl(input)).pathname;
     if (path.endsWith("/u/notebook")) return Response.json({ private: privateRepo });
     if (path.includes("/git/trees/")) {
       calls.tree++;
@@ -89,7 +89,7 @@ function githubFetch() {
       return Response.json({ tree }, { headers: { ETag: etag } });
     }
     if (path.endsWith(`/contents/docs/${id}.md`) && init?.method === "DELETE") {
-      if (JSON.parse(String(init.body)).sha !== sha) return new Response(null, { status: 409 });
+      if (requestJson(init).sha !== sha) return new Response(null, { status: 409 });
       deleted = true;
       return Response.json({ content: null });
     }
@@ -97,7 +97,7 @@ function githubFetch() {
       if (init?.method === "PUT") {
         pinsFile = {
           sha: "3".repeat(40),
-          content: Buffer.from(JSON.parse(String(init.body)).content, "base64").toString(),
+          content: Buffer.from(requestJson(init).content, "base64").toString(),
         };
         return Response.json({ content: { sha: pinsFile.sha } });
       }

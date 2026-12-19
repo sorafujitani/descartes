@@ -12,3 +12,7 @@ debug-storybook.log
 __screenshots__/
 dist-editor/
 .pnpm-store/
+
+# Generated test reports and local session exports
+.vitest/
+/pi-session-*.html

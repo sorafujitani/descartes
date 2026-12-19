@@ -1,7 +1,7 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { matchDocument, rankResults, searchTerms, client } from "../packages/shared/src/index.ts";
-import { memoryStore } from "../apps/api/dev/demo.ts";
+import { matchDocument, rankResults, searchTerms, client } from "@descartes/shared";
+import { memoryStore } from "../dev/demo.ts";
 import { route } from "./support.ts";
 
 test("Unicode-normalized multi-term search matches titles and body and ranks titles first", () => {
@@ -24,7 +24,7 @@ test("search endpoint uses the same matcher in demo, supports rename, and reject
   const store = memoryStore();
   const doc = await store.save(crypto.randomUUID(), "# 日本語\nFull-text needle");
   const api = client("https://app.test", {}, async (input, init) =>
-    route(new Request(String(input), init), store),
+    route(new Request(input, init), store),
   );
   assert.equal((await api.search("NEEDLE 日本語")).items[0]?.id, doc.id);
   await api.save("# Renamed\n別の内容", doc);
@@ -39,7 +39,7 @@ test("search follows empty intermediate scan pages and progressively ranks a glo
   for (let i = 0; i < 64; i++) await store.save(crypto.randomUUID(), `# Other ${i}\nbody`);
   const wanted = await store.save(crypto.randomUUID(), "# Needle\nlast page");
   const api = client("https://app.test", {}, async (input, init) =>
-    route(new Request(String(input), init), store),
+    route(new Request(input, init), store),
   );
   const counts: number[] = [];
   const result = await api.search("needle", undefined, (items) => counts.push(items.length));

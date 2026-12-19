@@ -1,6 +1,6 @@
 /** Map evicting its oldest entries beyond a count and an optional total weight. */
 export class Lru<K, V> {
-  private map = new Map<K, V>();
+  private map = new Map<K, { value: V; weight: number }>();
   private weight = 0;
   constructor(
     private maxSize: number,
@@ -12,16 +12,16 @@ export class Lru<K, V> {
   }
   /** Reads without changing eviction order. */
   get(key: K) {
-    return this.map.get(key);
+    return this.map.get(key)?.value;
   }
   /** Reads and marks the entry as most recently used. */
   touch(key: K) {
-    const value = this.map.get(key);
-    if (value !== undefined) {
+    const entry = this.map.get(key);
+    if (entry) {
       this.map.delete(key);
-      this.map.set(key, value);
+      this.map.set(key, entry);
     }
-    return value;
+    return entry?.value;
   }
   /** Inserts as most recent; a value heavier than the whole budget is not stored. */
   set(key: K, value: V) {
@@ -31,14 +31,18 @@ export class Lru<K, V> {
     while (
       this.map.size &&
       (this.map.size >= this.maxSize || this.weight + weight > this.maxWeight)
-    )
-      this.delete(this.map.keys().next().value as K);
-    this.map.set(key, value);
+    ) {
+      const oldest = this.map.keys().next();
+      if (oldest.done) break;
+      this.delete(oldest.value);
+    }
+    this.map.set(key, { value, weight });
     this.weight += weight;
   }
   delete(key: K) {
-    if (!this.map.has(key)) return;
-    this.weight -= this.weigh(this.map.get(key)!);
+    const entry = this.map.get(key);
+    if (!entry) return;
+    this.weight -= entry.weight;
     this.map.delete(key);
   }
   clear() {

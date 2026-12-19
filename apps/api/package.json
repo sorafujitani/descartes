@@ -6,5 +6,9 @@
     "@descartes/shared": "workspace:*",
     "hono": "5.0.1",
     "jose": "6.2.18"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261119.0-beta",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8000"
   }
 }

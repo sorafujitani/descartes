@@ -1,10 +1,10 @@
 import { test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { github, type Env, type NotebookStorage } from "../apps/api/src/github.ts";
-import { INDEX_DOC_BYTES, SearchIndex } from "../apps/api/src/search-index.ts";
-import { client } from "../packages/shared/src/index.ts";
-import { answerGraphql, blobLookups, route } from "./support.ts";
+import { github, type NotebookStorage } from "../src/github.ts";
+import { INDEX_DOC_BYTES, SearchIndex } from "../src/search-index.ts";
+import { client } from "@descartes/shared";
+import { answerGraphql, blobLookups, route, requestUrl, requestJson } from "./support.ts";
 import { SqliteStorage } from "./sqlite.ts";
 
 const idOf = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -13,7 +13,7 @@ function fixture(storage: NotebookStorage, count = 65) {
   let clock = 0,
     // Above every fixture document's SHA.
     revision = 1_000_000;
-  const env: Env = {
+  const env = {
     GITHUB_REPOSITORY: "u/index-fixture",
     GITHUB_BRANCH: "main",
     GITHUB_TOKEN: "fixture",
@@ -45,7 +45,7 @@ function fixture(storage: NotebookStorage, count = 65) {
     return markdown;
   };
   const send: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
+    const url = new URL(requestUrl(input));
     if (url.pathname.endsWith("index-fixture")) {
       counts.metadata++;
       return Response.json({ private: true });
@@ -81,7 +81,7 @@ function fixture(storage: NotebookStorage, count = 65) {
     const id = url.pathname.split("/").at(-1)!.slice(0, -3);
     if (init?.method === "PUT") {
       counts.writes++;
-      const body = JSON.parse(String(init.body));
+      const body = requestJson(init);
       if (body.sha !== docs.get(id)?.sha) return new Response(null, { status: 409 });
       const doc = {
         sha: shaOf(++revision),
@@ -115,7 +115,7 @@ function fixture(storage: NotebookStorage, count = 65) {
 const apiFor = (store: ReturnType<typeof github>, count: () => void = () => {}) =>
   client("https://app.test", {}, async (input, init) => {
     count();
-    return route(new Request(String(input), init), store);
+    return route(new Request(input, init), store);
   });
 
 /** Runs `body` with fresh SQLite storage standing in for the Durable Object's. */
@@ -494,7 +494,7 @@ test("a GitHub read failure during indexing returns 502 without disabling the in
       const f = fixture(storage, 3);
       let fail = true;
       const store = f.fresh(async (input, init) => {
-        if (fail && new URL(String(input)).pathname === "/graphql") {
+        if (fail && new URL(requestUrl(input)).pathname === "/graphql") {
           fail = false;
           return Response.json({ errors: [{ message: "upstream-secret" }] });
         }
@@ -543,7 +543,7 @@ test("only a complete warm marks the tree", () =>
     assert.equal(mark(), undefined);
     // Failed blob reads leave the index incomplete too.
     const failing: typeof fetch = async (input, init) =>
-      /\/git\/blobs\/|\/graphql$/.test(String(input))
+      /\/git\/blobs\/|\/graphql$/.test(requestUrl(input))
         ? new Response(null, { status: 502 })
         : f.send(input, init);
     assert.deepEqual(await f.fresh(failing).warm(), {
@@ -605,8 +605,31 @@ test("failing storage degrades list and warm to running without the index", asyn
     assert.equal(f.counts.notModified, 1); // The in-memory ETag still works.
     await assert.rejects(store.search("needle"), { status: 503 });
     assert.doesNotMatch(JSON.stringify(warning.mock.calls), /storage-secret/);
-    assert.equal(warning.mock.calls.length, 2); // Once per adapter.
+    assert.equal(warning.mock.calls.length, 3); // Two opens and one retry after the backoff.
   } finally {
     warning.mockRestore();
   }
 });
+
+test("a transient error opening SQLite retries on the same adapter after backoff", () =>
+  withStorage(async (storage) => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const f = fixture(storage, 1);
+      const exec = storage.sql.exec;
+      storage.sql.exec = () => {
+        throw new Error("temporarily unavailable");
+      };
+      const store = f.fresh();
+      await assert.rejects(store.search("needle"), { status: 503 });
+      storage.sql.exec = exec;
+      await assert.rejects(store.search("needle"), { status: 503 });
+      assert.equal(f.counts.tree, 0);
+      assert.equal(warning.mock.calls.length, 1);
+      f.advance();
+      assert.equal((await store.search("needle")).items.length, 1);
+      assert.equal(storage.count("blobs"), 1);
+    } finally {
+      warning.mockRestore();
+    }
+  }));

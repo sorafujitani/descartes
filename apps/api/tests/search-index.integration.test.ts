@@ -1,16 +1,12 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
-import { build } from "vite";
+import { source, startWorker } from "./workerd.ts";
 
-const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
-const ENTRY = "virtual:index-worker";
 // A test object around the real SearchIndex. It keeps the listing it stored, as the adapter's
 // tree does, so queries for that listing exercise the table path rather than bound JSON.
 const worker = `
 import { DurableObject } from "cloudflare:workers";
-import { SearchIndex } from ${JSON.stringify(source("../../api/src/search-index.ts"))};
+import { SearchIndex } from ${JSON.stringify(source("../src/search-index.ts"))};
 import { searchTerms } from ${JSON.stringify(source("../../../packages/shared/src/search.ts"))};
 export class Index extends DurableObject {
   constructor(ctx, env) {
@@ -52,56 +48,11 @@ export default {
   },
 };`;
 
-/** Bundles the TypeScript sources into one module workerd can run. */
-async function bundle() {
-  const output = await build({
-    configFile: false,
-    logLevel: "silent",
-    plugins: [
-      {
-        name: "index-worker",
-        resolveId: (id) => (id === ENTRY ? "\0" + ENTRY : undefined),
-        load: (id) => (id === "\0" + ENTRY ? worker : undefined),
-      },
-    ],
-    build: {
-      write: false,
-      minify: false,
-      rolldownOptions: {
-        input: ENTRY,
-        external: ["cloudflare:workers"],
-        preserveEntrySignatures: "strict",
-        output: { format: "es" },
-      },
-    },
-  });
-  const [result] = Array.isArray(output) ? output : [output];
-  if (!("output" in result)) throw new Error("Unexpected build result.");
-  return result.output[0].code;
-}
-
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const uuid = (n: number) => `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
 
 test("the index runs on a real workerd SQLite Durable Object: trigram FTS, short terms, prune and restarts", async () => {
-  const mf = new Miniflare({
-    enableDevRegistry: false,
-    telemetry: { enabled: false },
-    workers: [
-      {
-        config: {
-          name: "index-test",
-          compatibilityDate: "2026-05-01",
-          env: { INDEX: { type: "durable-object", worker: "index-test", exportName: "Index" } },
-          exports: { Index: { type: "durable-object", storage: "sqlite" } },
-          manifest: {
-            mainModule: "index.js",
-            modules: { "index.js": { type: "esm", contents: await bundle() } },
-          },
-        },
-      },
-    ],
-  });
+  const mf = await startWorker(worker, "INDEX", "Index");
   async function call<T = never>(op: string, ...args: unknown[]): Promise<T> {
     const response = await mf.dispatchFetch("http://index.test/", {
       method: "POST",

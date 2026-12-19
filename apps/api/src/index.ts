@@ -1,11 +1,10 @@
 import { authorize } from "./auth.ts";
-import { HttpError, type Env } from "./github.ts";
 import { notebookFor, type WorkerEnv } from "./notebook.ts";
-import { fail } from "./repository.ts";
+import { fail, HttpError } from "./repository.ts";
 import { createApi } from "./routes.ts";
 export { Notebook } from "./notebook.ts";
 
-const configured = (env: Env) =>
+const configured = (env: WorkerEnv) =>
   !!env.GITHUB_TOKEN && /^[-\w.]+\/[-\w.]+$/.test(env.GITHUB_REPOSITORY);
 const app = createApi<WorkerEnv>(
   async (req, env) => {
