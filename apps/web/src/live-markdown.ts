@@ -132,7 +132,20 @@ class TitlePlaceholder extends WidgetType {
 const titlePlaceholder = Decoration.widget({ widget: new TitlePlaceholder(), side: 1 });
 const hiddenMark = Decoration.replace({});
 const inlineCode = Decoration.mark({ class: "cm-inline-code" });
-const linkLabel = Decoration.mark({ class: "cm-link-label" });
+/** Only live Markdown links are clickable. Code, images and raw text stay editable. */
+function linkMark(destination: string) {
+  const href = destination.replace(/^<(.+)>$/, "$1").replace(/\\([()\\])/g, "$1");
+  if (!/^https?:\/\//i.test(href)) return;
+  try {
+    const url = new URL(href);
+    return Decoration.mark({
+      class: "cm-link-label",
+      attributes: { "data-note-link": url.href, title: url.href },
+    });
+  } catch {
+    return;
+  }
+}
 const inlineMarks = new Set(["EmphasisMark", "CodeMark", "StrikethroughMark"]);
 /** Modal commands can place the caret inside marks the regular editor skips. */
 export const revealModalSyntax = Facet.define<boolean, boolean>({
@@ -175,15 +188,24 @@ function taskDecorations(view: EditorView): DecorationSet {
             marks.push({ name: child.name, from: child.from, to: child.to });
           const open = marks.find((mark) => mark.name === "LinkMark");
           const close = marks.filter((mark) => mark.name === "LinkMark")[1];
-          const url = marks.find((mark) => mark.name === "URL");
+          const url = marks.find((mark) => mark.name === "URL" && close && mark.from >= close.to);
           // Only [label](url) links: the label stays, the brackets and URL hide.
           if (open && close && url && close.from > open.to) {
-            ranges.push(linkLabel.range(open.to, close.from));
+            const link = linkMark(view.state.doc.sliceString(url.from, url.to));
+            if (link) ranges.push(link.range(open.to, close.from));
             if (!editing(node.from, node.to)) {
               ranges.push(hiddenMark.range(open.from, open.to));
               ranges.push(hiddenMark.range(close.from, node.to));
             }
           }
+        } else if (node.name === "URL") {
+          // A formatted label may itself look like a URL. Only the enclosing link wins.
+          for (let parent = node.node.parent; parent; parent = parent.parent)
+            if (parent.name === "Link" || parent.name === "Image") return;
+          const text = view.state.doc.sliceString(node.from, node.to);
+          const bare = text.replace(/[。、，！？）】」』]+$/u, "");
+          const link = linkMark(/^www\./i.test(bare) ? "https://" + bare : bare);
+          if (link) ranges.push(link.range(node.from, node.from + bare.length));
         }
         if (node.name === "Table") {
           // Tables keep their columns aligned in a monospaced font.

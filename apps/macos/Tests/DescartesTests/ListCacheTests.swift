@@ -162,6 +162,76 @@ final class ListCacheTests: XCTestCase {
     XCTAssertEqual(book.message, "offline")
   }
 
+  @MainActor func testColdPickerShowsPinsBeforeTheFirstRefreshAndOffline() async throws {
+    let file = try temporaryFile()
+    var pinned = second
+    pinned.pinned = true
+    let list = TitleList(etag: "\"cached\"", items: [first, pinned])
+    try FileManager.default.createDirectory(
+      at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try JSONEncoder().encode(list).write(to: file)
+    var requests = 0
+    let book = Notebook(
+      demo: true,
+      lister: { etag in
+        requests += 1
+        XCTAssertEqual(etag, list.etag)
+        throw Problem("offline")
+      }, listFile: file)
+    book.browse()
+    let picker = PickerSheet(book: book)
+    XCTAssertEqual(picker.rows, [pinned, first])
+    XCTAssertEqual(requests, 0)
+    try await settle(book)
+    XCTAssertEqual(requests, 1)
+    XCTAssertEqual(picker.rows, [pinned, first])
+  }
+
+  @MainActor func testActivationFetchesPinsBeforeBrowseAndCoalescesReturns() async throws {
+    let file = try temporaryFile()
+    var pinned = second
+    pinned.pinned = true
+    var requests = 0
+    let book = Notebook(
+      demo: true,
+      lister: { _ in
+        requests += 1
+        return TitleList(etag: "\"v1\"", items: [self.first, pinned])
+      }, listFile: file)
+    book.prefetchTitles()
+    book.prefetchTitles()
+    try await settle(book)
+    book.prefetchTitles()
+    XCTAssertFalse(book.refreshing)
+    XCTAssertFalse(book.picking)
+    book.browse()
+    XCTAssertEqual(PickerSheet(book: book).rows, [pinned, first])
+    XCTAssertEqual(requests, 1)
+    try await settle(book)
+  }
+
+  @MainActor func testPinFailureRollsBackWithoutPublishingSpeculativePinsToDisk() async throws {
+    let file = try temporaryFile()
+    let list = TitleList(etag: "\"v1\"", items: [first, second])
+    let book = Notebook(
+      demo: true, lister: { _ in list },
+      pinner: { _, _ in throw Problem("offline") }, listFile: file)
+    book.refreshList()
+    try await settle(book)
+    let pin = try XCTUnwrap(book.setPinned(second.id, pinned: true))
+    XCTAssertFalse(book.busy)
+    XCTAssertNil(book.setPinned(first.id, pinned: true))
+    book.browse()
+    XCTAssertFalse(book.refreshing)
+    XCTAssertEqual(PickerSheet(book: book).rows.first?.id, second.id)
+    XCTAssertEqual(try JSONDecoder().decode(TitleList.self, from: Data(contentsOf: file)), list)
+    await pin.value
+    XCTAssertEqual(book.message, "offline")
+    XCTAssertFalse(book.pinning)
+    XCTAssertEqual(book.items, list.items)
+    XCTAssertEqual(try JSONDecoder().decode(TitleList.self, from: Data(contentsOf: file)), list)
+  }
+
   @MainActor func testPinningSortsPinnedNotesFirstAndPersistsToCache() async throws {
     let file = try temporaryFile()
     var pinCalls: [(UUID, Bool)] = []
@@ -177,7 +247,14 @@ final class ListCacheTests: XCTestCase {
     try await settle(book)
     XCTAssertEqual(book.items.map(\.title), ["A", "B"])
 
-    await book.setPinned(second.id, pinned: true)
+    let pin = try XCTUnwrap(book.setPinned(second.id, pinned: true))
+    book.browse()
+    let picker = PickerSheet(book: book)
+    XCTAssertTrue(book.picking)
+    XCTAssertEqual(picker.rows.first?.id, second.id)
+    XCTAssertEqual(picker.rows.first?.pinned, true)
+    XCTAssertTrue(pinCalls.isEmpty, "the initial picker needs no server response")
+    await pin.value
     XCTAssertEqual(pinCalls.count, 1)
     XCTAssertEqual(pinCalls[0].0, second.id)
     XCTAssertEqual(pinCalls[0].1, true)
@@ -189,7 +266,9 @@ final class ListCacheTests: XCTestCase {
     XCTAssertEqual(cached.items.map(\.title), ["B", "A"])
     XCTAssertEqual(cached.items.map(\.pinned), [true, false])
 
-    await book.setPinned(second.id, pinned: false)
+    let unpin = try XCTUnwrap(book.setPinned(second.id, pinned: false))
+    XCTAssertEqual(picker.rows.map(\.id), [first.id, second.id])
+    await unpin.value
     XCTAssertEqual(book.items.map(\.title), ["A", "B"])
     XCTAssertEqual(book.items.map(\.pinned), [false, false])
   }

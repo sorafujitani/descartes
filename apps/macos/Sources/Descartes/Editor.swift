@@ -130,6 +130,7 @@ enum VimMode: String {
   private var focusRequest = 0
   /// Called with each message for tests.
   var observe: ((String) -> Void)?
+  var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
   /// One image cache per API origin, kept for the run. Memory and disk hits need no credentials;
   /// each download reads them again (`ImageCache.make`), so fixing them needs no restart.
   private var imageCaches: [URL: ImageCache] = [:]
@@ -284,8 +285,8 @@ enum VimMode: String {
     if url.scheme == EditorScheme.scheme || url.scheme == "about" {
       return decisionHandler(.allow)
     }
-    // Links (⌘-click) open in the browser; the editor page never navigates away.
-    if ["http", "https"].contains(url.scheme) { NSWorkspace.shared.open(url) }
+    // External links open in the browser; the editor page never navigates away.
+    if ["http", "https"].contains(url.scheme) { openExternal(url) }
     decisionHandler(.cancel)
   }
   func webView(
@@ -293,7 +294,7 @@ enum VimMode: String {
     for action: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let url = action.request.url, ["http", "https"].contains(url.scheme) {
-      NSWorkspace.shared.open(url)
+      openExternal(url)
     }
     return nil
   }

@@ -243,7 +243,7 @@ struct NoteWindow: View {
       "⌘←：箇条書き・チェックの直後へ、もう一度で行頭へ",
       "選択して * _ ` ~ [：選択した文字を記号で囲む（[ はリンク）",
       "URLを選択した文字に貼り付け：リンク [文字](URL) にする",
-      "⌘クリック：リンクを開く",
+      "クリック：リンクをブラウザで開く（⌥クリックで編集）",
       "⇧Return：リスト項目・引用の中で改行",
       "行末で Delete：次の項目の本文をつなげる",
       "⌘B・⌘I などをもう一度：書式を外す",
@@ -372,13 +372,16 @@ struct NoteWindow: View {
     NSApp.terminate(nil)
     return false
   }
+  func applicationDidBecomeActive(_ notification: Notification) {
+    book.prefetchTitles()
+  }
   func applicationDidResignActive(_ notification: Notification) {
     // Switching to another app saves at once instead of waiting for the idle delay.
     if book.dirty { book.persistCurrentDraft() }
     book.autosave()
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if book.busy {
+    if book.busy || book.pinning {
       NSSound.beep()
       return .terminateCancel
     }

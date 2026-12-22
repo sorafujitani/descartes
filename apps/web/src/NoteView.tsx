@@ -309,13 +309,28 @@ export const NoteView = forwardRef<
               setTimeout(() => composedShortcut(view));
               return false;
             },
-            mousedown(event, view) {
-              // ⌘-click (Ctrl-click elsewhere) opens a link, as in the Mac app.
-              if (!(event.metaKey || event.ctrlKey) || event.button !== 0) return false;
-              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
-              if (pos == null) return false;
-              const line = view.state.doc.lineAt(pos);
-              const href = linkAt(line.text, pos - line.from);
+            click(event, view) {
+              if (
+                event.button !== 0 ||
+                event.altKey ||
+                event.shiftKey ||
+                event.detail > 1 ||
+                view.compositionStarted ||
+                !view.state.selection.main.empty
+              )
+                return false;
+              // Hit-test the rendered label, not the nearest caret position in blank space.
+              let href =
+                event.target instanceof Element
+                  ? event.target.closest<HTMLElement>("[data-note-link]")?.dataset.noteLink
+                  : undefined;
+              // Keep the explicit shortcut for source mode and unrendered URLs.
+              if (!href && (event.metaKey || event.ctrlKey)) {
+                const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+                if (pos == null) return false;
+                const line = view.state.doc.lineAt(pos);
+                href = linkAt(line.text, pos - line.from);
+              }
               if (!href) return false;
               let url: URL;
               try {

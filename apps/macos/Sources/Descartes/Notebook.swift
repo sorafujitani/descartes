@@ -80,7 +80,10 @@ import SwiftUI
     return message
   }
   @Published var query = ""
-  @Published var items: [Summary] = []
+  @Published private(set) var items: [Summary] = []
+  @Published private(set) var pinning = false
+  private var lastListCheck: ContinuousClock.Instant?
+  private var pinRevision = 0
   /// A background title refresh; unlike `busy`, it never blocks opening a listed note.
   @Published private(set) var refreshing = false
   let demo: Bool
@@ -107,7 +110,7 @@ import SwiftUI
   private var dirtySince: ContinuousClock.Instant?
   private var suppressDraftPersistence = false
 
-  /// `listFile` keeps the last complete title list (ids and titles only, never note bodies) so
+  /// `listFile` keeps the last title list (ids, titles and pins, never note bodies) so
   /// the picker has something to show before the network answers.
   init(
     demo: Bool, store: Store? = nil, lister: Lister? = nil, pinner: Pinner? = nil,
@@ -176,8 +179,8 @@ import SwiftUI
     guard let id = base?.id else { return false }
     return items.first(where: { $0.id == id })?.pinned ?? (base?.pinned ?? false)
   }
-  var canPin: Bool { base != nil && !busy && !picking }
-  var canDelete: Bool { base != nil && !busy && !picking }
+  var canPin: Bool { base != nil && !busy && !picking && !pinning }
+  var canDelete: Bool { base != nil && !busy && !picking && !pinning }
   static func title(of text: String) -> String {
     let first = text.prefix(while: { !$0.isNewline })
     return first.hasPrefix("# ") ? first.dropFirst(2).trimmingCharacters(in: .whitespaces) : ""
@@ -262,9 +265,19 @@ import SwiftUI
     try? JSONEncoder().encode(TitleList(etag: listETag, items: items)).write(
       to: listFile, options: .atomic)
   }
+  func prefetchTitles() {
+    // Check other devices' pins on return, not just when the picker opens.
+    if let lastListCheck, .now - lastListCheck < .seconds(15) { return }
+    refreshList(quietly: true)
+  }
+  private func cancelListRefresh() {
+    refreshTask?.cancel()
+    refreshTask = nil
+    refreshing = false
+  }
   /// Revalidates the title list in the background. An unchanged list costs an empty 304.
-  func refreshList() {
-    guard refreshTask == nil else { return }
+  func refreshList(quietly: Bool = false) {
+    guard refreshTask == nil, !pinning else { return }
     refreshing = true
     refreshTask = Task { [self] in
       defer {
@@ -274,14 +287,37 @@ import SwiftUI
         }
       }
       do {
-        guard let fresh = try await lister(listETag), !Task.isCancelled else { return }
-        items = Summary.sorted(fresh.items)
+        let response = try await lister(listETag)
+        guard !Task.isCancelled else { return }
+        lastListCheck = .now
+        pinRevision += 1
+        guard let fresh = response else { return }
+        let sorted = Summary.sorted(fresh.items)
+        if sorted != items { items = sorted }
         listETag = fresh.etag
         persistTitleList()
       } catch {
-        if !Task.isCancelled { message = error.localizedDescription }
+        if !Task.isCancelled && (!quietly || picking) { message = error.localizedDescription }
       }
     }
+  }
+  /// Pin metadata can change without changing the body SHA. Use it before the next
+  /// picker opens, but never let a slow read undo a newer pin or title-list response.
+  private func readDocument(_ id: UUID) async throws -> Document {
+    let version = pinRevision
+    var document = try await getter(id)
+    try Task.checkCancellation()
+    guard document.id == id else { throw Problem("文書の応答が正しくありません。") }
+    let row = items.first { $0.id == id }
+    if pinning { return document }
+    if version != pinRevision {
+      if let row { document.pinned = row.pinned }
+    } else if document.pinned != (row?.pinned ?? false) {
+      applyPin(id, title: row?.title ?? document.title, pinned: document.pinned)
+      listETag = nil
+      persistTitleList()
+    }
+    return document
   }
   func open(_ id: UUID) {
     whenSaved { [self] in
@@ -297,9 +333,8 @@ import SwiftUI
       Task { [self] in
         defer { self.busy = false }
         do {
-          let document = try await self.getter(id)
+          let document = try await self.readDocument(id)
           guard !Task.isCancelled else { return }
-          guard document.id == id else { throw Problem("文書の応答が正しくありません。") }
           self.noteCache.store(document)
           self.load(document)
           self.picking = false
@@ -330,17 +365,13 @@ import SwiftUI
         }
       }
       do {
-        let fresh = try await getter(cached.id)
+        let fresh = try await readDocument(cached.id)
         guard !Task.isCancelled, token == verificationID,
           base?.id == cached.id, base?.sha == cached.sha
         else { return }
-        guard fresh.id == cached.id else { throw Problem("文書の応答が正しくありません。") }
         if fresh.sha == cached.sha {
-          var verified = fresh
-          // A pin response may have won the race with this read; do not revert it.
-          verified.pinned = base?.pinned ?? fresh.pinned
-          if verified.pinned != cached.pinned { noteCache.store(verified) }
-          base = verified
+          if fresh.pinned != cached.pinned { noteCache.store(fresh) }
+          base = fresh
           return
         }
         _ = noteCache.store(fresh)
@@ -423,41 +454,51 @@ import SwiftUI
     draftStore.remove(draft)
     refreshDrafts()
   }
-  func setPinned(_ id: UUID, pinned: Bool) async {
-    guard !busy else { return }
-    busy = true
+  private func applyPin(_ id: UUID, title: String, pinned: Bool) {
+    let row = Summary(id: id, title: title, pinned: pinned)
+    items = Summary.sorted(items.filter { $0.id != id } + [row])
+  }
+  @discardableResult func setPinned(_ id: UUID, pinned: Bool) -> Task<Void, Never>? {
+    guard !busy, !pinning else { return nil }
+    let existing = items.first { $0.id == id }
+    guard let title = existing?.title ?? (base?.id == id ? base?.title : nil) else { return nil }
+
+    // Publish the new order in the same event as the click. Keep both disk caches and
+    // the ETag at their confirmed values until the server acknowledges the change.
+    let previous = items
+    let interrupted = refreshing
+    cancelListRefresh()
+    pinning = true
     message = ""
-    defer { busy = false }
-    do {
-      let next = try await pinner(id, pinned)
-      // An older title refresh must not revert the new pin state.
-      refreshTask?.cancel()
-      refreshTask = nil
-      refreshing = false
-      if var current = base, current.id == id {
-        current.pinned = next
-        base = current
+    applyPin(id, title: title, pinned: pinned)
+    return Task {
+      defer {
+        pinRevision += 1
+        pinning = false
+        if interrupted { refreshList(quietly: true) }
       }
-      if var cached = noteCache.cached(id) {
-        cached.pinned = next
-        _ = noteCache.store(cached)
+      do {
+        let next = try await pinner(id, pinned)
+        if next != pinned { applyPin(id, title: title, pinned: next) }
+        if var current = base, current.id == id {
+          current.pinned = next
+          base = current
+        }
+        if var cached = noteCache.cached(id) {
+          cached.pinned = next
+          _ = noteCache.store(cached)
+        }
+        listETag = nil
+        persistTitleList()
+      } catch {
+        items = previous
+        message = error.localizedDescription
       }
-      if let index = items.firstIndex(where: { $0.id == id }) {
-        items[index].pinned = next
-      } else if let current = base, current.id == id {
-        items.append(Summary(id: current.id, title: current.title, pinned: next))
-      }
-      items = Summary.sorted(items)
-      listETag = nil
-      persistTitleList()
-    } catch {
-      message = error.localizedDescription
     }
   }
   func togglePin() {
     guard canPin, let id = base?.id else { return }
-    let next = !isPinned
-    Task { await setPinned(id, pinned: next) }
+    setPinned(id, pinned: !isPinned)
   }
   func deleteCurrent(confirm: (Document, Bool) async -> Bool) async {
     guard canDelete, let document = base else { return }
@@ -481,9 +522,7 @@ import SwiftUI
       // An older title refresh must not restore the deleted item to memory or disk.
       noteCache.remove(document.id)
       discardCurrentDraft()
-      refreshTask?.cancel()
-      refreshTask = nil
-      refreshing = false
+      cancelListRefresh()
       items.removeAll { $0.id == document.id }
       listETag = nil
       persistTitleList()

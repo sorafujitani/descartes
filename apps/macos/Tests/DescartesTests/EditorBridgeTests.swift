@@ -92,6 +92,42 @@ import XCTest
 }
 
 final class EditorBridgeTests: XCTestCase {
+  @MainActor func testClickOpensLinkInBrowserWithoutNavigatingTheNote() async throws {
+    let text = "# T\n[サイト](https://example.org/path?q=1#part)\nhttps://example.com/test"
+    let editor = try await EditorHarness(text)
+    var urls: [String] = []
+    editor.book.editor.openExternal = { urls.append($0.absoluteString) }
+    try await editor.until("live links") { try await editor.count("[data-note-link]") == 2 }
+    editor.window.makeFirstResponder(editor.view)
+    _ = try await editor.js("window.descartes.focus(); window.descartes.select(0, 0)")
+    for index in 0..<2 {
+      let point = try await editor.js("""
+        (() => {
+          const rect = document.querySelectorAll('[data-note-link]')[\(index)].getBoundingClientRect();
+          return [rect.x + 3, rect.y + rect.height / 2];
+        })()
+        """)
+      let coords = try XCTUnwrap(point as? [Double])
+      let location = NSPoint(x: coords[0], y: editor.view.bounds.height - coords[1])
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try XCTUnwrap(
+          NSEvent.mouseEvent(
+            with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: editor.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        if type == .leftMouseDown {
+          editor.view.mouseDown(with: event)
+          _ = try await editor.js("document.body.offsetHeight")
+        } else {
+          editor.view.mouseUp(with: event)
+        }
+      }
+      try await editor.until("browser request", timeout: 2) { urls.count > index }
+    }
+    XCTAssertEqual(urls, ["https://example.org/path?q=1#part", "https://example.com/test"])
+    XCTAssertEqual(editor.view.url, EditorScheme.page)
+    XCTAssertEqual(editor.book.text, text)
+  }
+
   @MainActor func testTheNoteIsShownWithLiveMarkdown() async throws {
     try XCTSkipIf(EditorScheme.bundledRoot() == nil, "Run pnpm test:macos to build the editor.")
     let editor = try await EditorHarness("# 買い物\n- [ ] 牛乳\n- [x] 卵\n- 箇条書き\n> 引用\n```\ncode\n```")

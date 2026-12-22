@@ -178,7 +178,7 @@ export const CodeBlockFences: StoryObj<typeof meta> = {
   },
 };
 
-/** Quotes, numbered todos, strikethrough and ⌘-click links, as in the Mac app. */
+/** Quotes, numbered todos, strikethrough and live links, as in the Mac app. */
 export const RichMarkdown: StoryObj<typeof meta> = {
   play: async ({ canvasElement, userEvent }) => {
     const dom = await waitFor(() => {
@@ -188,7 +188,7 @@ export const RichMarkdown: StoryObj<typeof meta> = {
     });
     const view = EditorView.findFromDOM(dom)!;
     const doc =
-      "# T\n1. [ ] 一\n2. [x] 二\n> 引用\n~~消す~~\n[サイト](https://example.com/a)\n[無効](https://example.com:wrong)\n末尾";
+      "# T\n1. [ ] 一\n2. [x] 二\n> 引用\n~~消す~~\n[サイト](https://example.com/a)\n[無効](https://example.com:wrong)\n裸 https://example.org/a_(b)。\n[危険](javascript:alert)\n`https://example.net`\n末尾";
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: doc } });
     view.focus();
     view.dispatch({ selection: { anchor: doc.length } });
@@ -199,7 +199,7 @@ export const RichMarkdown: StoryObj<typeof meta> = {
     view.dispatch({ selection: { anchor: doc.indexOf("引用") } });
     await userEvent.keyboard("{Backspace}");
     await expect(view.state.doc.toString()).toContain("\n引用\n");
-    // ⌘-click (Ctrl-click elsewhere) on a link opens it; a plain click only moves the caret.
+    // A regular click opens a live link without navigating the editor.
     const opened: string[] = [];
     const clickLink = spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
       this: HTMLAnchorElement,
@@ -207,26 +207,31 @@ export const RichMarkdown: StoryObj<typeof meta> = {
       opened.push(this.href);
     });
     try {
-      const press = (label: string, modifier: boolean) => {
-        const at = view.state.doc.toString().indexOf(label) + 1;
-        const point = view.coordsAtPos(at)!;
-        view.contentDOM.dispatchEvent(
-          new MouseEvent("mousedown", {
-            bubbles: true,
-            cancelable: true,
-            button: 0,
-            clientX: point.left + 1,
-            clientY: (point.top + point.bottom) / 2,
-            metaKey: modifier && /Mac/.test(navigator.platform),
-            ctrlKey: modifier && !/Mac/.test(navigator.platform),
-          }),
-        );
-      };
-      press("サイト", false);
-      press("無効", true);
-      await expect(opened).toEqual([]);
-      press("サイト", true);
+      const links = () => dom.querySelectorAll<HTMLElement>("[data-note-link]");
+      await expect(Array.from(links(), (node) => node.textContent)).toEqual([
+        "サイト",
+        "https://example.org/a_(b)",
+      ]);
+      const label = links()[0]!;
+      await userEvent.click(label);
       await expect(opened).toEqual(["https://example.com/a"]);
+      await userEvent.click(links()[1]!);
+      await expect(opened).toEqual(["https://example.com/a", "https://example.org/a_(b)"]);
+      const click = (init: MouseEventInit) =>
+        links()[0]!.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, ...init }),
+        );
+      click({ altKey: true });
+      click({ shiftKey: true });
+      click({ button: 2 });
+      await expect(opened).toHaveLength(2);
+      click({ metaKey: true });
+      await expect(opened).toHaveLength(3);
+      const start = view.state.doc.toString().indexOf("サイト");
+      view.dispatch({ selection: { anchor: start, head: start + 2 } });
+      click({});
+      await expect(opened).toHaveLength(3);
+      await expect(view.state.doc.toString()).toBe(doc.replace("> 引用", "引用"));
     } finally {
       clickLink.mockRestore();
     }

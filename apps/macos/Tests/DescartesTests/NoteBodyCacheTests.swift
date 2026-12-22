@@ -41,6 +41,53 @@ final class NoteBodyCacheTests: XCTestCase {
       NSNumber(value: 0o700))
   }
 
+  @MainActor func testSameBodyWithNewRemotePinIsFirstBeforeOpeningSearch() async throws {
+    let root = directory()
+    let id = UUID()
+    let cached = document(id, "# Z\nbody", 1)
+    let cache = root.appending(path: "cache")
+    XCTAssertTrue(NoteCache(directory: cache).store(cached))
+    var fresh = cached
+    fresh.pinned = true
+    let file = root.appending(path: "titles.json")
+    let list = TitleList(
+      etag: "\"old\"", items: [Summary(id: UUID(), title: "A"), Summary(id: id, title: "Z")])
+    try JSONEncoder().encode(list).write(to: file)
+    let book = Notebook(
+      demo: true, lister: { _ in nil }, listFile: file, getter: { _ in fresh },
+      noteCacheDirectory: cache, draftDirectory: directory())
+    book.open(id)
+    try await wait(for: .seconds(2)) { !book.revalidating }
+    XCTAssertTrue(book.isPinned)
+    book.browse()
+    XCTAssertEqual(PickerSheet(book: book).rows.first?.id, id)
+    let persisted = try JSONDecoder().decode(TitleList.self, from: Data(contentsOf: file))
+    XCTAssertTrue(persisted.items.first?.pinned == true)
+    XCTAssertNil(persisted.etag)
+    try await wait(for: .seconds(2)) { !book.refreshing }
+  }
+
+  @MainActor func testSlowCachedReadCannotRevertNewLocalPin() async throws {
+    let cached = document(UUID(), "# T")
+    let cache = directory()
+    XCTAssertTrue(NoteCache(directory: cache).store(cached))
+    var resume: CheckedContinuation<Document, Never>?
+    let book = Notebook(
+      demo: true, pinner: { _, value in value }, listFile: directory().appending(path: "titles"),
+      getter: { _ in await withCheckedContinuation { resume = $0 } },
+      noteCacheDirectory: cache, draftDirectory: directory())
+    book.open(cached.id)
+    try await wait(for: .seconds(2)) { resume != nil }
+    book.togglePin()
+    XCTAssertTrue(book.isPinned)
+    try await wait(for: .seconds(2)) { !book.pinning }
+    resume?.resume(returning: cached)
+    try await wait(for: .seconds(2)) { !book.revalidating }
+    XCTAssertTrue(book.isPinned)
+    XCTAssertEqual(book.base?.pinned, true)
+    XCTAssertEqual(NoteCache(directory: cache).cached(cached.id)?.pinned, true)
+  }
+
   @MainActor func testCachedOpeningKeepsLocalEditsWhenRemoteChanged() async throws {
     let cacheDirectory = directory()
     let draftDirectory = directory()

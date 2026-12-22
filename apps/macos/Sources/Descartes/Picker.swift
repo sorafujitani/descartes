@@ -82,7 +82,7 @@ struct PickerSheet: View {
   @ObservedObject var book: Notebook
   @State private var selection: UUID?
   var rows: [Summary] {
-    Self.filter(book.items, query: book.query)
+    book.query.isEmpty ? book.items : Self.filter(book.items, query: book.query)
   }
   static func filter(_ items: [Summary], query: String) -> [Summary] {
     // The title list is already alphabetized. A stable partition preserves that order
@@ -95,7 +95,8 @@ struct PickerSheet: View {
     return pins + others
   }
   func current(in list: [Summary]) -> UUID? {
-    list.first(where: { $0.id == selection })?.id ?? list.first?.id
+    if let selection, list.contains(where: { $0.id == selection }) { return selection }
+    return list.first?.id
   }
   func step(_ offset: Int, in list: [Summary]) {
     guard !list.isEmpty else { return }
@@ -137,8 +138,8 @@ struct PickerSheet: View {
                 in: RoundedRectangle(cornerRadius: 7)
               ).contextMenu {
                 Button(row.pinned ? "ピン留めを解除" : "ピン留め") {
-                  Task { await book.setPinned(row.id, pinned: !row.pinned) }
-                }
+                  book.setPinned(row.id, pinned: !row.pinned)
+                }.disabled(book.pinning)
               }.id(row.id)
             }
             if rows.isEmpty && !book.busy && !book.refreshing {

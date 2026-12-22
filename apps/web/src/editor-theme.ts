@@ -142,7 +142,11 @@ export const noteTheme = EditorView.theme(
       backgroundColor: "var(--color-code-bg)",
       fontSize: "0.9em",
     },
-    ".cm-link-label": { color: "var(--color-accent)", textDecoration: "underline" },
+    ".cm-link-label": {
+      color: "var(--color-accent)",
+      textDecoration: "underline",
+      cursor: "pointer",
+    },
     ".cm-table": { fontFamily: "var(--font-code)", fontSize: "0.9em" },
     ".cm-rule": {
       backgroundImage:
