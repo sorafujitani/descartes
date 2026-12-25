@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, test, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
-import { act, createElement } from "react";
+import { act, createElement, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { attachTimeout, client, type Document } from "@descartes/shared";
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
-import { App, autosaveTiming, uploadWait } from "./App";
-import { NotePalette, recentNotes } from "./NotePalette";
+import { App } from "./App";
+import { autosaveTiming } from "./useAutosave";
+import { uploadWait } from "./useNoteSession";
+import { NotePalette } from "./NotePalette";
+import { recentNotes } from "./recentNotes";
 import { draftKeyForNote, newDraftKey, saveDraft } from "./draftCache";
 import { cacheNote, cachedNote } from "./noteCache";
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -163,6 +166,20 @@ test("page hide checkpoints the latest untitled text even before the throttle ex
   });
   assert.equal(JSON.parse(localStorage.getItem("noteDrafts") ?? "[]")[0]?.markdown, "# \n書きかけ");
   assert.equal(writes.length, 0);
+});
+
+test("page hide preserves an edit made before React can render it", async () => {
+  fakeTimers();
+  const { api } = recordingApi();
+  await mount(createElement(App, { api, initialId: null }));
+  await act(async () => {
+    editor().dispatch({ changes: { from: 2, insert: "\nlast edit" } });
+    window.dispatchEvent(new Event("pagehide"));
+  });
+  assert.equal(
+    JSON.parse(localStorage.getItem("noteDrafts") ?? "[]")[0]?.markdown,
+    "# \nlast edit",
+  );
 });
 
 test("selected document opens without waiting for the title index", async () => {
@@ -387,6 +404,37 @@ test("live task editing preserves CRLF and full-document formatting", async () =
     host.querySelector<HTMLInputElement>('.note input[type="checkbox"]')!.click();
   });
   assert.equal((await requests[0]!.json()).markdown, markdown.replace("- [ ] a", "- [x] a"));
+});
+
+test("closing the switcher cancels a full-text search and reopening keeps only the mode", async () => {
+  fakeTimers();
+  const searches: AbortSignal[] = [];
+  const response = deferred<Response>();
+  const api = client("https://app.test", {}, async (url, init) => {
+    if (String(url).includes("/api/search")) {
+      searches.push(init!.signal!);
+      return response.promise;
+    }
+    return Response.json({ items: [], next: null });
+  });
+  await mount(createElement(App, { api, initialId: null }));
+  await click("ノート一覧");
+  const field = () => host.querySelector<HTMLInputElement>('.palette input[type="search"]')!;
+  await key(field(), { key: "Tab" });
+  await input(field(), "unfinished");
+  await advance(200);
+  assert.equal(searches.length, 1);
+  await key(field(), { key: "Escape" });
+  assert.equal(searches[0]!.aborted, true);
+  await click("ノート一覧");
+  assert.equal(field().value, "");
+  assert.equal(field().getAttribute("aria-label"), "本文も検索");
+  await act(async () => {
+    response.resolve(
+      Response.json({ items: [{ id: "old", title: "Old result", rank: 1 }], next: null }),
+    );
+  });
+  assert.doesNotMatch(host.textContent!, /Old result/);
 });
 
 test("full-text search debounces input and ignores a stale response even when transport ignores abort", async () => {
@@ -740,6 +788,27 @@ function deviceCopyApi(
   return { api, reads, writes, requests };
 }
 
+test("a discarded StrictMode check cannot replace a cached note or interrupt editing", async () => {
+  cacheNote(saved);
+  const reads = [deferred<Document>(), deferred<Document>()];
+  const signals: (AbortSignal | undefined)[] = [];
+  const { api } = recordingApi();
+  api.get = (_id, signal) => {
+    const read = reads[signals.length]!;
+    signals.push(signal);
+    return read.promise;
+  };
+  await mount(createElement(StrictMode, null, createElement(App, { api, initialId: saved.id })));
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0]?.aborted, true);
+  await act(async () => reads[1]!.resolve(saved));
+  await inputDocument("# Working");
+  await act(async () => reads[0]!.resolve({ ...saved, markdown: "# Stale", sha: "3".repeat(40) }));
+  assert.equal(cachedNote(saved.id)?.markdown, saved.markdown);
+  assert.equal(editor().state.sliceDoc(), "# Working");
+  assert.equal(host.querySelector('[role="alert"]'), null);
+});
+
 test("a note kept on the device opens at once and saves only after the server confirms it", async () => {
   cacheNote(saved);
   const read = deferred<Response>();
@@ -867,32 +936,39 @@ test("a check of a device copy that never answers delays saves only briefly", as
   assert.equal(editor().state.sliceDoc(), "# ");
 });
 
-test("a check answered after a save of the device copy changes neither the note nor the device copy", async () => {
-  fakeTimers();
-  cacheNote(saved);
-  const read = deferred<Response>();
-  const { api, writes } = deviceCopyApi(read.promise);
-  await mount(createElement(App, { api, initialId: saved.id }));
-  await inputDocument("# Draft\nsaved first");
-  await act(async () => {
-    window.dispatchEvent(new Event("pagehide"));
-  });
-  const acknowledged = { ...saved, markdown: "# Draft\nsaved first", sha: "2".repeat(40) };
-  assert.deepEqual(cachedNote(saved.id), acknowledged);
-  // An answer that predates the save, with an older version.
-  await act(async () => {
-    read.resolve(Response.json({ ...saved, markdown: "# Draft\nolder", sha: "9".repeat(40) }));
-  });
-  assert.equal(editor().state.sliceDoc(), "# Draft\nsaved first");
-  assert.deepEqual(cachedNote(saved.id), acknowledged);
-  assert.equal(host.querySelector('[role="alert"]'), null);
-  await inputDocument("# Draft\nsaved first, then more");
-  await advance(autosaveTiming.idle);
-  assert.deepEqual(writes[1]?.body, {
-    markdown: "# Draft\nsaved first, then more",
-    sha: acknowledged.sha,
-  });
-});
+test.each([200, 404])(
+  "a late %i response cannot replace an acknowledged save on screen or on disk",
+  async (status) => {
+    fakeTimers();
+    cacheNote(saved);
+    const read = deferred<Response>();
+    const { api, writes } = deviceCopyApi(read.promise);
+    await mount(createElement(App, { api, initialId: saved.id }));
+    await inputDocument("# Draft\nsaved first");
+    await act(async () => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    const acknowledged = { ...saved, markdown: "# Draft\nsaved first", sha: "2".repeat(40) };
+    assert.deepEqual(cachedNote(saved.id), acknowledged);
+    // An answer that predates the save, with an older version.
+    await act(async () => {
+      read.resolve(
+        status === 404
+          ? Response.json({ error: "Not found." }, { status })
+          : Response.json({ ...saved, markdown: "# Draft\nolder", sha: "9".repeat(40) }),
+      );
+    });
+    assert.equal(editor().state.sliceDoc(), "# Draft\nsaved first");
+    assert.deepEqual(cachedNote(saved.id), acknowledged);
+    assert.equal(host.querySelector('[role="alert"]'), null);
+    await inputDocument("# Draft\nsaved first, then more");
+    await advance(autosaveTiming.idle);
+    assert.deepEqual(writes[1]?.body, {
+      markdown: "# Draft\nsaved first, then more",
+      sha: acknowledged.sha,
+    });
+  },
+);
 
 test("a note deleted elsewhere is dropped from the device and from recent notes", async () => {
   cacheNote(saved);
@@ -1465,7 +1541,8 @@ test("pinning puts the note at the top of the switcher, title search, and full-t
   assert.equal(pinned, false);
   await click("ノート一覧");
   vi.useFakeTimers();
-  await input(search, "shared");
+  const reopened = palette.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await input(reopened, "shared");
   await advance(250);
   const unpinnedFullTextTitles = [
     ...palette.querySelectorAll<HTMLElement>(".palette-list .palette-title"),
@@ -1478,6 +1555,6 @@ test("pinning puts the note at the top of the switcher, title search, and full-t
   await act(async () => {
     palette.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
   });
-  await input(search, "");
+  await input(reopened, "");
   assert.equal(palette.textContent!.includes("ピン留め"), false);
 });

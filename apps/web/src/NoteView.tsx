@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import {
   Annotation,
   Compartment,
@@ -61,81 +61,75 @@ const noteLanguage = new Language(
   markdownLanguage.name,
 );
 
+type NoteViewProps = {
+  ref?: Ref<NoteViewHandle>;
+  markdown: string;
+  onChange: (next: string, persist?: boolean) => void;
+  /** Single-range edits for the native mirror, in the original UTF-16 coordinates. */
+  onPatch?: (edit: {
+    from: number;
+    to: number;
+    insert: string;
+    length: number;
+    persist: boolean;
+  }) => void;
+  focusAt?: number | null;
+  readOnly?: boolean;
+  /** Show the raw Markdown: no hidden marks, widgets or typing shortcuts (Mac source mode). */
+  raw?: boolean;
+  /** Optional keybindings that should take precedence over the default editor keys. */
+  keyboardExtension?: Extension;
+  /** Resolves repository image names to URLs; the web app uses /api/assets/. */
+  assetUrl?: (name: string) => string;
+  /**
+   * Uploads a pasted, dropped or chosen image and resolves to its Markdown path; it reports its
+   * own errors and rejects to insert nothing. Without it (the Mac app), images are not taken.
+   */
+  uploadImage?: (file: File) => Promise<string>;
+  /** Called when uploading into this editor starts (true) and when it is over or the editor is gone. */
+  onUploading?: (uploading: boolean) => void;
+};
+
 /** One document, one selection/undo history. Markdown is never split into form fields or reserialized. */
-export const NoteView = forwardRef<
-  NoteViewHandle,
-  {
-    markdown: string;
-    onChange: (next: string, persist?: boolean) => void;
-    /** Single-range edits for the native mirror, in the original UTF-16 coordinates. */
-    onPatch?: (edit: {
-      from: number;
-      to: number;
-      insert: string;
-      length: number;
-      persist: boolean;
-    }) => void;
-    focusAt?: number | null;
-    readOnly?: boolean;
-    /** Show the raw Markdown: no hidden marks, widgets or typing shortcuts (Mac source mode). */
-    raw?: boolean;
-    /** Optional keybindings that should take precedence over the default editor keys. */
-    keyboardExtension?: Extension;
-    /** Resolves repository image names to URLs; the web app uses /api/assets/. */
-    assetUrl?: (name: string) => string;
-    /**
-     * Uploads a pasted, dropped or chosen image and resolves to its Markdown path; it reports its
-     * own errors and rejects to insert nothing. Without it (the Mac app), images are not taken.
-     */
-    uploadImage?: (file: File) => Promise<string>;
-    /** Called when uploading into this editor starts (true) and when it is over or the editor is gone. */
-    onUploading?: (uploading: boolean) => void;
-  }
->(function NoteView(
-  {
-    markdown: source,
-    onChange,
-    onPatch,
-    focusAt,
-    readOnly = false,
-    raw = false,
-    keyboardExtension = noKeyboardExtension,
-    assetUrl,
-    uploadImage,
-    onUploading,
-  },
+export function NoteView({
   ref,
-) {
+  markdown: source,
+  onChange,
+  onPatch,
+  focusAt,
+  readOnly = false,
+  raw = false,
+  keyboardExtension = noKeyboardExtension,
+  assetUrl,
+  uploadImage,
+  onUploading,
+}: NoteViewProps) {
   const root = useRef<HTMLElement>(null);
   const editor = useRef<EditorView | null>(null);
-  const access = useRef(new Compartment());
-  const keyboard = useRef(new Compartment());
-  const live = useRef(new Compartment());
-  const rawRef = useRef(raw);
-  rawRef.current = raw;
-  const change = useRef(onChange);
-  change.current = onChange;
-  const patch = useRef(onPatch);
-  patch.current = onPatch;
-  const uploadRef = useRef(uploadImage);
-  uploadRef.current = uploadImage;
-  const uploadingRef = useRef(onUploading);
-  uploadingRef.current = onUploading;
+  const [access] = useState(() => new Compartment());
+  const [keyboard] = useState(() => new Compartment());
+  const [live] = useState(() => new Compartment());
+  // CodeMirror listeners and the imperative upload handle outlive individual renders.
+  // Publish callbacks only after React commits, before dispatching any reconfiguration.
+  const handlers = useRef({ raw, onChange, onPatch, uploadImage, onUploading });
+  useLayoutEffect(() => {
+    handlers.current = { raw, onChange, onPatch, uploadImage, onUploading };
+  }, [raw, onChange, onPatch, uploadImage, onUploading]);
   /** Uploads in progress, each settled once its images are inserted. */
   const uploads = useRef(new Set<Promise<void>>());
   /** Starts uploading `files` to `pos`; editing goes on meanwhile. */
   const startUpload = (view: EditorView, files: readonly File[], pos: number) => {
-    const upload = uploadRef.current;
+    const upload = handlers.current.uploadImage;
     if (!upload || !files.length) return false;
     const done = uploadImages(view, files, pos, upload, () => editor.current === view).finally(
       () => {
         uploads.current.delete(done);
         // A destroyed editor already reported that it stopped uploading.
-        if (!uploads.current.size && editor.current === view) uploadingRef.current?.(false);
+        if (!uploads.current.size && editor.current === view) handlers.current.onUploading?.(false);
       },
     );
     uploads.current.add(done);
-    if (uploads.current.size === 1) uploadingRef.current?.(true);
+    if (uploads.current.size === 1) handlers.current.onUploading?.(true);
     return true;
   };
   /** The editor's text as last emitted or applied; echoing it back needs no comparison. */
@@ -202,7 +196,7 @@ export const NoteView = forwardRef<
     let absorbSpaceAt: number | null = null;
     /** The todo shortcut for text committed by an IME, once the composition has ended. */
     const composedShortcut = (view: EditorView, tries = 5) => {
-      if (editor.current !== view || rawRef.current || view.state.readOnly) return;
+      if (editor.current !== view || handlers.current.raw || view.state.readOnly) return;
       if (view.composing || view.compositionStarted) {
         if (tries > 0) setTimeout(() => composedShortcut(view, tries - 1), 20);
         return;
@@ -228,20 +222,25 @@ export const NoteView = forwardRef<
           history(),
           drawSelection(),
           EditorView.lineWrapping,
-          access.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
-          keyboard.current.of(keyboardExtension),
+          access.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+          keyboard.of(keyboardExtension),
           noteKeymap,
           noteLanguage,
           keymap.of([...historyKeymap, ...defaultKeymap]),
           syntaxHighlighting(proseHighlight),
-          live.current.of(raw ? [] : liveExtensions),
+          live.of(raw ? [] : liveExtensions),
           noteTheme,
           ...(assetUrl ? [assetSource.of(assetUrl)] : []),
           EditorView.inputHandler.of((view, from, to, insert) => {
             const absorb = absorbSpaceAt;
             absorbSpaceAt = null;
             // Let the IME own the selection until commit, including its first replacement.
-            if (rawRef.current || view.state.readOnly || view.composing || view.compositionStarted)
+            if (
+              handlers.current.raw ||
+              view.state.readOnly ||
+              view.composing ||
+              view.compositionStarted
+            )
               return false;
             if (from !== to && insert.length === 1 && "*_`~[".includes(insert)) {
               const doc = view.state.doc.toString();
@@ -279,7 +278,7 @@ export const NoteView = forwardRef<
           EditorView.domEventHandlers({
             paste(event, view) {
               // Text wins: spreadsheets and documents also offer a picture of what was copied.
-              if (!uploadRef.current || view.state.readOnly) return false;
+              if (!handlers.current.uploadImage || view.state.readOnly) return false;
               if (event.clipboardData?.getData("text/plain")) return false;
               const files = imageFiles(event.clipboardData);
               if (!files.length) return false;
@@ -287,14 +286,14 @@ export const NoteView = forwardRef<
               return startUpload(view, files, view.state.selection.main.head);
             },
             dragover(event, view) {
-              if (!uploadRef.current || view.state.readOnly) return false;
+              if (!handlers.current.uploadImage || view.state.readOnly) return false;
               if (!event.dataTransfer?.types.includes("Files")) return false;
               event.preventDefault();
               event.dataTransfer.dropEffect = "copy";
               return true;
             },
             drop(event, view) {
-              if (!uploadRef.current || view.state.readOnly) return false;
+              if (!handlers.current.uploadImage || view.state.readOnly) return false;
               const files = imageFiles(event.dataTransfer);
               if (!files.length) return false;
               event.preventDefault();
@@ -373,7 +372,11 @@ export const NoteView = forwardRef<
               const before = update.startState.doc;
               // Large notes cross the WebKit bridge as a splice, not a copy of the whole note.
               // Use a snapshot for disjoint Vim edits and non-normalized line separators.
-              if (patch.current && before.length >= 4096 && update.state.lineBreak === "\n") {
+              if (
+                handlers.current.onPatch &&
+                before.length >= 4096 &&
+                update.state.lineBreak === "\n"
+              ) {
                 let count = 0,
                   from = 0,
                   to = 0,
@@ -386,12 +389,12 @@ export const NoteView = forwardRef<
                   }
                 });
                 if (count === 1 && !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(insert)) {
-                  patch.current({ from, to, insert, length: before.length, persist });
+                  handlers.current.onPatch({ from, to, insert, length: before.length, persist });
                   return;
                 }
               }
               synced.current = update.state.sliceDoc();
-              change.current(synced.current, persist);
+              handlers.current.onChange(synced.current, persist);
             }
           }),
         ],
@@ -401,13 +404,13 @@ export const NoteView = forwardRef<
     return () => {
       editor.current = null;
       // Images still uploading are no longer inserted anywhere.
-      if (uploads.current.size) uploadingRef.current?.(false);
+      if (uploads.current.size) handlers.current.onUploading?.(false);
       view.destroy();
     };
   }, []);
   useLayoutEffect(() => {
     editor.current?.dispatch({
-      effects: access.current.reconfigure([
+      effects: access.reconfigure([
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
       ]),
@@ -416,12 +419,12 @@ export const NoteView = forwardRef<
   }, [readOnly]);
   useLayoutEffect(() => {
     const view = editor.current;
-    if (view && keyboard.current.get(view.state) !== keyboardExtension) {
-      view.dispatch({ effects: keyboard.current.reconfigure(keyboardExtension) });
+    if (view && keyboard.get(view.state) !== keyboardExtension) {
+      view.dispatch({ effects: keyboard.reconfigure(keyboardExtension) });
     }
   }, [keyboardExtension]);
   useLayoutEffect(() => {
-    editor.current?.dispatch({ effects: live.current.reconfigure(raw ? [] : liveExtensions) });
+    editor.current?.dispatch({ effects: live.reconfigure(raw ? [] : liveExtensions) });
   }, [raw]);
   useLayoutEffect(() => {
     const view = editor.current;
@@ -454,4 +457,4 @@ export const NoteView = forwardRef<
     }
   }, [focusAt]);
   return <article ref={root} className="note document-editor" aria-label="ノート" />;
-});
+}

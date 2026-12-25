@@ -3,7 +3,7 @@
  * web app, with an optional Vim keymap here. The page talks to Swift through
  * `window.webkit.messageHandlers.descartes` and exposes `window.descartes` for Swift to call.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Extension } from "@codemirror/state";
 import { caretBelowTitle, findMatch } from "@descartes/shared";
@@ -65,34 +65,31 @@ function EditorApp() {
   const [missing, setMissing] = useState(false);
   const editor = useRef<NoteViewHandle>(null);
   const finder = useRef<HTMLInputElement>(null);
-  const queryRef = useRef(query);
-  queryRef.current = query;
   function find(forward: boolean) {
     const field = editor.current;
     if (!field) return;
     const match = findMatch(
       field.value,
-      queryRef.current,
+      query,
       forward ? field.selectionEnd : field.selectionStart,
       forward,
     );
-    setMissing(Boolean(queryRef.current) && !match);
+    setMissing(Boolean(query) && !match);
     if (match) field.setSelectionRange(match.start, match.end);
     post({ type: "found", found: Boolean(match) });
   }
-  const findRef = useRef(find);
-  findRef.current = find;
-  const revision = useRef(note.revision);
-  revision.current = note.revision;
+  const findFromMenu = useEffectEvent(find);
+  const snapshot = useEffectEvent(() =>
+    post({
+      type: "change",
+      revision: note.revision,
+      markdown: editor.current?.value ?? "",
+      persist: false,
+    }),
+  );
   useEffect(() => {
     window.descartes = {
-      snapshot: () =>
-        post({
-          type: "change",
-          revision: revision.current,
-          markdown: editor.current?.value ?? "",
-          persist: false,
-        }),
+      snapshot: () => snapshot(),
       load(markdown, caret, revision) {
         setMissing(false);
         setNote((current) => ({
@@ -115,13 +112,16 @@ function EditorApp() {
         if (action === "show") {
           setFinding(true);
           requestAnimationFrame(() => finder.current?.select());
-        } else findRef.current(action === "next");
+        } else findFromMenu(action === "next");
       },
       focus: () => editor.current?.focus(),
       text: () => editor.current?.value ?? "",
       select: (start, end) => editor.current?.setSelectionRange(start, end),
     };
     post({ type: "ready" });
+    return () => {
+      delete window.descartes;
+    };
   }, []);
   return (
     <>

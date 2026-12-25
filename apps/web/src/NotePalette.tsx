@@ -18,34 +18,7 @@ import {
   type Summary,
 } from "@descartes/shared";
 
-const recentKey = "recentNotes";
-/** Notes opened most recently, newest first (ids only; titles come from the list). */
-export function recentNotes(): string[] {
-  try {
-    const value = JSON.parse(localStorage.getItem(recentKey) ?? "[]");
-    return Array.isArray(value) ? value.filter((id) => typeof id === "string") : [];
-  } catch {
-    return [];
-  }
-}
-export function rememberNote(id: string) {
-  try {
-    localStorage.setItem(
-      recentKey,
-      JSON.stringify([id, ...recentNotes().filter((other) => other !== id)].slice(0, 12)),
-    );
-  } catch {
-    /* Storage may be unavailable (private mode); recents are only a convenience. */
-  }
-}
-/** A note deleted elsewhere is no longer offered as the note to reopen. */
-export function forgetNote(id: string) {
-  try {
-    localStorage.setItem(recentKey, JSON.stringify(recentNotes().filter((other) => other !== id)));
-  } catch {
-    /* Storage may be unavailable (private mode); recents are only a convenience. */
-  }
-}
+import { recentNotes } from "./recentNotes";
 
 type Row = Summary & { snippet?: string };
 /** Rows re-render only when their own state changes, not on every highlight move. */
@@ -119,29 +92,11 @@ type Props = {
  * checkbox and buttons stay reachable from the keyboard. When no title matches, the only row
  * offers to search the text instead.
  */
-export const NotePalette = memo(function NotePalette({
-  api,
-  docs,
-  currentId,
-  open,
-  error,
-  loading,
-  revision = 0,
-  onClose,
-  onSelect,
-  onPreview,
-}: Props) {
+export const NotePalette = memo(function NotePalette({ open, ...props }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLUListElement>(null);
-  const [query, setQuery] = useState("");
   const [fullText, setFullText] = useState(false);
-  const [matches, setMatches] = useState<SearchResult[]>([]);
-  const [searchDone, setSearchDone] = useState(true);
-  const [searchError, setSearchError] = useState("");
-  const [active, setActive] = useState(0);
-  const [recent, setRecent] = useState<string[]>([]);
-  const deferred = useDeferredValue(query);
+  const { onClose } = props;
   useLayoutEffect(() => {
     const element = dialog.current;
     if (!element) return;
@@ -149,16 +104,11 @@ export const NotePalette = memo(function NotePalette({
       if (element.open) element.close();
       return;
     }
-    if (!element.open) {
-      setQuery("");
-      setActive(0);
-      setRecent(recentNotes());
-      element.showModal?.();
-      requestAnimationFrame(() => field.current?.focus());
-    }
+    if (!element.open) element.showModal?.();
+    const focus = requestAnimationFrame(() => field.current?.focus());
     // The mobile keyboard shrinks the visible viewport without changing 100vh.
     const viewport = window.visualViewport;
-    if (!viewport) return;
+    if (!viewport) return () => cancelAnimationFrame(focus);
     const updateViewport = () => {
       element.style.setProperty("--palette-viewport-height", `${viewport.height}px`);
       element.style.setProperty("--palette-viewport-top", `${viewport.offsetTop}px`);
@@ -167,10 +117,55 @@ export const NotePalette = memo(function NotePalette({
     viewport.addEventListener("resize", updateViewport);
     viewport.addEventListener("scroll", updateViewport);
     return () => {
+      cancelAnimationFrame(focus);
       viewport.removeEventListener("resize", updateViewport);
       viewport.removeEventListener("scroll", updateViewport);
     };
   }, [open]);
+  return (
+    <dialog
+      ref={dialog}
+      className="palette"
+      aria-label="ノート一覧"
+      onClose={onClose}
+      onClick={(event) => {
+        if (event.target === dialog.current) onClose();
+      }}
+    >
+      {open && (
+        <PaletteSearch {...props} field={field} fullText={fullText} setFullText={setFullText} />
+      )}
+    </dialog>
+  );
+});
+
+// Each opening gets a fresh query, selection and request lifetime. Only the search mode persists.
+function PaletteSearch({
+  api,
+  docs,
+  currentId,
+  error,
+  loading,
+  revision = 0,
+  onClose,
+  onSelect,
+  onPreview,
+  field,
+  fullText,
+  setFullText,
+}: Omit<Props, "open"> & {
+  field: React.RefObject<HTMLInputElement | null>;
+  fullText: boolean;
+  setFullText: (value: boolean) => void;
+}) {
+  const list = useRef<HTMLUListElement>(null);
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState<SearchResult[]>([]);
+  const [searchDone, setSearchDone] = useState(true);
+  const [searchError, setSearchError] = useState("");
+  const [active, setActive] = useState(0);
+  const [recent] = useState(recentNotes);
+  const deferred = useDeferredValue(query);
   const indexed = useMemo(
     () => docs.map((doc) => ({ doc, text: normalizeSearch(doc.title) })),
     [docs],
@@ -180,8 +175,6 @@ export const NotePalette = memo(function NotePalette({
     [docs],
   );
   const sections = useMemo((): { label: string; rows: Row[] }[] => {
-    // A closed switcher keeps no rows, so list updates and typing in the note stay cheap.
-    if (!open) return [];
     if (fullText && deferred.trim()) {
       const ranked = rankResults(
         matches.map((item) => {
@@ -209,21 +202,21 @@ export const NotePalette = memo(function NotePalette({
       { label: "最近", rows: recents },
       { label: "すべてのノート", rows: rest },
     ].filter((section) => section.rows.length);
-  }, [open, indexed, pinnedIds, deferred, fullText, matches, recent]);
+  }, [indexed, pinnedIds, deferred, fullText, matches, recent]);
   const rows = useMemo(() => sections.flatMap((section) => section.rows), [sections]);
   /** No title matches the query: offer full-text search in place of an empty list. */
-  const offerFullText = open && !fullText && Boolean(deferred.trim()) && !rows.length;
+  const offerFullText = !fullText && Boolean(deferred.trim()) && !rows.length;
   const searchText = () => {
     setFullText(true);
     field.current?.focus();
   };
   const highlighted = rows[active]?.id;
   useEffect(() => {
-    if (!open || !highlighted || !onPreview) return;
+    if (!highlighted || !onPreview) return;
     // Wait until the highlight settles, so arrowing through the list reads only where it stops.
     const timer = setTimeout(() => onPreview(highlighted), 150);
     return () => clearTimeout(timer);
-  }, [open, highlighted, onPreview]);
+  }, [highlighted, onPreview]);
   useEffect(() => setActive(0), [deferred, fullText]);
   useEffect(() => {
     list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView?.({ block: "nearest" });
@@ -263,15 +256,7 @@ export const NotePalette = memo(function NotePalette({
   );
   let index = -1;
   return (
-    <dialog
-      ref={dialog}
-      className="palette"
-      aria-label="ノート一覧"
-      onClose={onClose}
-      onClick={(event) => {
-        if (event.target === dialog.current) onClose();
-      }}
-    >
+    <>
       <div className="palette-search">
         <input
           ref={field}
@@ -301,7 +286,7 @@ export const NotePalette = memo(function NotePalette({
               !event.metaKey
             ) {
               event.preventDefault();
-              setFullText((value) => !value);
+              setFullText(!fullText);
             } else if (event.key === "Enter" && rows[active]) {
               event.preventDefault();
               choose(rows[active].id);
@@ -365,6 +350,6 @@ export const NotePalette = memo(function NotePalette({
           で閉じる
         </small>
       </div>
-    </dialog>
+    </>
   );
-});
+}

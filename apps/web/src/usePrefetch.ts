@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import { useCallback, useRef } from "react";
 import type { client, Document } from "@descartes/shared";
 
 /**
@@ -9,15 +9,12 @@ import type { client, Document } from "@descartes/shared";
  */
 const PREFETCH_TTL = 10_000;
 
-export function usePrefetch(
-  api: ReturnType<typeof client>,
-  currentRef: RefObject<Document | undefined>,
-) {
+export function usePrefetch(api: ReturnType<typeof client>, currentId: string | undefined) {
   const prefetched = useRef(new Map<string, { at: number; doc: Promise<Document> }>());
   const prefetch = useCallback(
     (id: string) => {
       const hit = prefetched.current.get(id);
-      if (id === currentRef.current?.id || (hit && Date.now() - hit.at < PREFETCH_TTL)) return;
+      if (id === currentId || (hit && Date.now() - hit.at < PREFETCH_TTL)) return;
       const doc = api.get(id);
       const entry = { at: Date.now(), doc };
       doc.catch(() => {
@@ -25,7 +22,7 @@ export function usePrefetch(
       });
       prefetched.current.set(id, entry);
     },
-    [api],
+    [api, currentId],
   );
   /** Opens a note, from a fresh prefetched copy when there is one. */
   const load = (id: string) => {

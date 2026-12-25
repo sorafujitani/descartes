@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { messageOf, type client, type Summary } from "@descartes/shared";
 
 const cacheKey = "noteList";
@@ -46,7 +46,9 @@ export function useDocuments(api: ReturnType<typeof client>) {
   const cached = useRef(initial);
   const local = useRef(new Map<string, Summary | null>());
   const docsRef = useRef(docs);
-  docsRef.current = docs;
+  useLayoutEffect(() => {
+    docsRef.current = docs;
+  }, [docs]);
   const upsert = useCallback((doc: Summary) => {
     const existing = docsRef.current.find((row) => row.id === doc.id);
     const next = summaryOf({
