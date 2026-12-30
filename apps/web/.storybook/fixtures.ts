@@ -1,4 +1,7 @@
+import { applyFolderChange } from "../../api/src/folders";
 import {
+  emptyFolders,
+  inFolder,
   matchDocument,
   rankResults,
   searchTerms,
@@ -69,6 +72,7 @@ export function createMockApi(
 ) {
   const documents = new Map(documentFixtures.map((doc) => [doc.id, { ...doc }]));
   const pins = new Set(options.pinned ?? []);
+  const folders = emptyFolders();
   const saved: Document[] = [];
   const withPin = <T extends { id: string }>(item: T): T =>
     pins.has(item.id) ? { ...item, pinned: true } : item;
@@ -90,11 +94,19 @@ export function createMockApi(
       if (!doc) throw new Error("文書が見つかりません。");
       return withPin({ ...doc });
     },
-    async search(query, signal, onPage) {
+    async folders() {
+      return structuredClone(folders);
+    },
+    async changeFolder(change) {
+      applyFolderChange(folders, change);
+      return structuredClone(folders);
+    },
+    async search(query, signal, onPage, folder) {
       signal?.throwIfAborted();
       if (options.searchError) throw new Error(options.searchError);
       const items = rankResults(
         [...documents.values()].flatMap((doc) => {
+          if (!inFolder(folders, doc.id, folder)) return [];
           const match = matchDocument(
             doc.id,
             doc.title,
@@ -108,7 +120,7 @@ export function createMockApi(
       onPage?.(items);
       return { items };
     },
-    async save(markdown, base) {
+    async save(markdown, base, settings) {
       if (options.saveError) throw new Error(options.saveError);
       const doc = {
         id: base?.id ?? "44444444-4444-4444-8444-444444444444",
@@ -116,6 +128,7 @@ export function createMockApi(
         markdown,
         sha: `fixture-save-${saved.length + 1}`,
       };
+      if (!base && settings?.folder) folders.assignments[doc.id] = settings.folder;
       documents.set(doc.id, doc);
       saved.push(doc);
       return withPin({ ...doc });

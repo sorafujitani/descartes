@@ -7,11 +7,12 @@ struct NotebookDraft: Codable, Equatable {
   let id: UUID?
   let base: Document?
   let markdown: String
+  let folder: String?
   let updatedAt: Date
 
   static func == (lhs: NotebookDraft, rhs: NotebookDraft) -> Bool {
     guard lhs.token == rhs.token, lhs.id == rhs.id, lhs.markdown == rhs.markdown,
-      lhs.updatedAt == rhs.updatedAt
+      lhs.folder == rhs.folder, lhs.updatedAt == rhs.updatedAt
     else {
       return false
     }
@@ -24,12 +25,15 @@ struct NotebookDraft: Codable, Equatable {
     }
   }
 
-  init(token: UUID = UUID(), id: UUID?, base: Document?, markdown: String, updatedAt: Date = Date())
-  {
+  init(
+    token: UUID = UUID(), id: UUID?, base: Document?, markdown: String, folder: String? = nil,
+    updatedAt: Date = Date()
+  ) {
     self.token = token
     self.id = id
     self.base = base
     self.markdown = markdown
+    self.folder = folder
     self.updatedAt = updatedAt
   }
 

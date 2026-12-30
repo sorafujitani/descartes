@@ -2,6 +2,7 @@ import { Hono, type Context } from "hono";
 import { defineHandler, type DefineHandler } from "hono/handler";
 import { titleOf, uuid } from "@descartes/shared";
 import type { ApiEnv } from "./api-middleware.ts";
+import { folderChange, folderScope } from "./folders.ts";
 import { jsonBody, privateHeaders } from "./http.ts";
 import { fail } from "./repository.ts";
 
@@ -49,10 +50,26 @@ async function save(c: Context<ApiEnv>, id?: string) {
       fail(400, "1行目に「# タイトル」を入力してください。");
 
     const sha = id ? versionOf(data) : undefined;
-    const doc = await c.get("store").save(id ?? crypto.randomUUID(), data.markdown, sha);
+    const folder = "folder" in data ? folderScope(data.folder) : undefined;
+    if (id && folder) fail(400, "Use the move operation to change folders.");
+    const doc = await c.get("store").save(id ?? crypto.randomUUID(), data.markdown, sha, folder);
     return c.json(doc, id ? 200 : 201);
   });
 }
+
+documents.get(
+  "/folders",
+  defineDocumentHandler((c: Context<ApiEnv>) =>
+    c.get("metrics").measure("folders", () => c.get("store").folders()),
+  ),
+);
+documents.put(
+  "/folders",
+  defineDocumentHandler(async (c: Context<ApiEnv>) => {
+    const change = folderChange(await jsonBody(c.req.raw, 2048));
+    return c.get("metrics").measure("folders", () => c.get("store").changeFolder(change));
+  }),
+);
 
 documents.get("/docs", async (c) => {
   const cursor = cursorOf(c.req.query("cursor"));
@@ -83,8 +100,9 @@ documents.get(
     const query = (c.req.query("q") ?? "").trim();
     if (query.length > 200) fail(400, "Search query is too long.");
     const cursor = cursorOf(c.req.query("cursor"));
+    const folder = folderScope(c.req.query("folder"));
     return query
-      ? c.get("metrics").measure("search", () => c.get("store").search(query, cursor))
+      ? c.get("metrics").measure("search", () => c.get("store").search(query, cursor, folder))
       : { items: [], next: null };
   }),
 );

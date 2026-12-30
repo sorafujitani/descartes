@@ -1,4 +1,6 @@
-import { titleOf, searchTerms, type Document } from "@descartes/shared";
+import { folderFile } from "./github/folders.ts";
+import { applyFolderChange } from "./folders.ts";
+import { inFolder, titleOf, searchTerms, type Document } from "@descartes/shared";
 import { semaphore } from "./concurrency.ts";
 import { documentBlobs, PAGE_DOCS } from "./github/blobs.ts";
 import { decode, githubHttp, putContent } from "./github/client.ts";
@@ -80,6 +82,7 @@ export function github(
     readBlob,
     blobSlot,
   );
+  const folders = folderFile(call, branch);
   const pinsFile = pinFile(call, branch, readBlob);
   let prunedAt = -Infinity;
   function prune() {
@@ -129,8 +132,10 @@ export function github(
     bytes: Uint8Array,
     sha?: string,
     committed?: (version: string) => void,
+    prepare?: () => Promise<unknown>,
   ): Promise<string> {
     const result = enqueueWrite(async () => {
+      if (prepare) await prepare();
       const version = await putContent(call, branch, path, "Save " + path, bytes, sha);
       committed?.(version);
       return version;
@@ -225,15 +230,27 @@ export function github(
       }));
       return { items, next: end < docs.length ? end : null };
     },
-    async search(query, cursor = 0) {
+    folders: folders.read,
+    changeFolder(change) {
+      return enqueueWrite(async () => {
+        if (change.type === "move") {
+          const response = await call("/contents/docs/" + change.id + ".md?ref=" + ref);
+          await response.body?.cancel();
+        }
+        return folders.update((state) => applyFolderChange(state, change));
+      }, false);
+    },
+    async search(query, cursor = 0, folder) {
       const terms = searchTerms(query);
       if (!terms.length) return { items: [], next: null };
       // Scanning GitHub blobs instead is too slow and too expensive in subrequests to be a
       // useful fallback, so an unusable index is reported rather than hidden.
       const unavailable: () => never = () => fail(503, "検索インデックスを利用できません。");
       if (!indexUsable()) unavailable();
-      const { entries, pinsSha } = await tree.read();
-      const budget = { left: PAGE_BUDGET };
+      const { entries: all, pinsSha } = await tree.read();
+      const scope = folder ? await folders.read() : undefined;
+      const entries = scope ? all.filter((e) => inFolder(scope, e.id, folder)) : all;
+      const budget = { left: PAGE_BUDGET - (scope ? 1 : 0) };
       const pins = await pinsFile.read(pinsSha, budget);
       const missing = indexed((database) => database.missing(entries)) ?? unavailable();
       const complete = () =>
@@ -289,15 +306,29 @@ export function github(
         ...(pins.has(id) ? { pinned: true } : {}),
       };
     },
-    async save(id, markdown, sha): Promise<Document> {
+    async save(id, markdown, sha, folder): Promise<Document> {
+      // Reserve a new UUID first. A failed folder write must never create a duplicate note on retry.
+      const prepare =
+        !sha && folder && folder !== "root"
+          ? () =>
+              folders.update((state) =>
+                applyFolderChange(state, { type: "move", id, previous: "root", folder }),
+              )
+          : undefined;
       const bytes = new TextEncoder().encode(markdown);
-      const version = await write("docs/" + id + ".md", bytes, sha, (version) => {
-        remember(version, markdown);
-        // Local and synchronous. A derived-index failure never fails a successful Git commit, and
-        // a note over INDEX_DOC_BYTES is stored by title only, so its CPU cost stays bounded.
-        indexed((database) => database.put([{ sha: version, markdown }]));
-        tree.apply(id, { id, sha: version, size: bytes.length });
-      });
+      const version = await write(
+        "docs/" + id + ".md",
+        bytes,
+        sha,
+        (version) => {
+          remember(version, markdown);
+          // Local and synchronous. A derived-index failure never fails a successful Git commit, and
+          // a note over INDEX_DOC_BYTES is stored by title only, so its CPU cost stays bounded.
+          indexed((database) => database.put([{ sha: version, markdown }]));
+          tree.apply(id, { id, sha: version, size: bytes.length });
+        },
+        prepare,
+      );
       return {
         id,
         markdown,
@@ -318,6 +349,13 @@ export function github(
           }),
         });
         await r.body?.cancel().catch(() => {});
+        try {
+          await folders.update((state) => {
+            delete state.assignments[id];
+          });
+        } catch {
+          // As with pins, a stale ID can never match a new note and the deletion is final.
+        }
         if (pinsFile.has(id)) {
           try {
             await pinsFile.update((current) => current.delete(id));

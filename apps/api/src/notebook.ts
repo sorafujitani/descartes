@@ -1,3 +1,4 @@
+import type { FolderChange } from "@descartes/shared";
 import { DurableObject } from "cloudflare:workers";
 import { github, type GitHubEnv, type GitHubRepository } from "./github.ts";
 import type { AccessEnv } from "./auth.ts";
@@ -21,14 +22,20 @@ export class Notebook extends DurableObject<GitHubEnv> implements GitHubReposito
   list(cursor: number) {
     return this.#repository.list(cursor);
   }
-  search(query: string, cursor?: number) {
-    return this.#repository.search(query, cursor);
+  folders() {
+    return this.#repository.folders();
+  }
+  changeFolder(change: FolderChange) {
+    return this.#repository.changeFolder(change);
+  }
+  search(query: string, cursor?: number, folder?: string) {
+    return this.#repository.search(query, cursor, folder);
   }
   get(id: string) {
     return this.#repository.get(id);
   }
-  save(id: string, markdown: string, sha?: string) {
-    return this.#repository.save(id, markdown, sha);
+  save(id: string, markdown: string, sha?: string, folder?: string) {
+    return this.#repository.save(id, markdown, sha, folder);
   }
   remove(id: string, sha: string) {
     return this.#repository.remove(id, sha);
@@ -83,9 +90,11 @@ export async function notebookFor(env: WorkerEnv): Promise<GitHubRepository> {
   return {
     privateOnly: (options) => relay(() => stub.privateOnly(options)),
     list: (cursor) => relay(() => stub.list(cursor)),
-    search: (query, cursor) => relay(() => stub.search(query, cursor)),
+    folders: () => relay(() => stub.folders()),
+    changeFolder: (change) => relay(() => stub.changeFolder(change)),
+    search: (query, cursor, folder) => relay(() => stub.search(query, cursor, folder)),
     get: (id) => relay(() => stub.get(id)),
-    save: (id, markdown, sha) => relay(() => stub.save(id, markdown, sha)),
+    save: (id, markdown, sha, folder) => relay(() => stub.save(id, markdown, sha, folder)),
     remove: (id, sha) => relay(() => stub.remove(id, sha)),
     pin: (id, pinned) => relay(() => stub.pin(id, pinned)),
     asset: (name) => relay(() => stub.asset(name)),

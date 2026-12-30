@@ -25,6 +25,7 @@ const untitled = "1行目に「# タイトル」を入力してください。";
 
 export type NoteSnapshot = {
   session: number;
+  folder?: string | undefined;
   base: Document | undefined;
   text: string;
   draftKey: string;
@@ -151,7 +152,7 @@ export function useAutosave({
           if (!titleOf(draft)) return false;
           state.draft = draft;
           state.again = false;
-          const options = { keepalive: state.keepalive };
+          const options = { keepalive: state.keepalive, folder: latest.current.folder };
           state.keepalive = false;
           const doc = await api.save(draft, base, options);
           upsert(doc);
@@ -224,7 +225,8 @@ export function useAutosave({
     const snapshot = latest.current;
     if (snapshot === persisted.current || snapshot.text === (snapshot.base?.markdown ?? blank))
       return;
-    if (saveDraft(snapshot.draftKey, snapshot.text, snapshot.base)) persisted.current = snapshot;
+    if (saveDraft(snapshot.draftKey, snapshot.text, snapshot.base, snapshot.folder))
+      persisted.current = snapshot;
     else setError((error) => error || "この端末に下書きを保存できませんでした。");
   });
   useEffect(() => {

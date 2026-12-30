@@ -709,6 +709,7 @@ test("the highlighted note is read before it is chosen and opens without another
     const path = new URL(String(url)).pathname;
     if (path === "/api/docs")
       return Response.json({ items: [{ id: other.id, title: other.title }], next: null });
+    if (path === "/api/folders") return Response.json({ folders: [], assignments: {} });
     reads.push(path);
     return Response.json(other);
   });
@@ -1557,4 +1558,39 @@ test("pinning puts the note at the top of the switcher, title search, and full-t
   });
   await input(reopened, "");
   assert.equal(palette.textContent!.includes("ピン留め"), false);
+});
+
+test("create a folder from the picker, save there with Command-N and move the same note back", async () => {
+  const { memoryStore } = await import("../../api/dev/demo.ts");
+  const { route } = await import("../../api/tests/support.ts");
+  const store = memoryStore();
+  const api = client("https://app.test", {}, async (input, init) =>
+    route(new Request(input, init), store),
+  );
+  await mount(createElement(App, { api, initialId: null }));
+  await click("ノート一覧");
+  await click("＋ フォルダ");
+  await input(host.querySelector<HTMLInputElement>('[aria-label="フォルダ名"]')!, "ブログ");
+  await click("作成");
+  const folder = (await api.folders()).folders[0]!.id;
+  const scope = () => host.querySelector<HTMLSelectElement>('[aria-label="フォルダで絞り込む"]')!;
+  assert.equal(scope().value, folder);
+  await key(scope(), { key: "n", metaKey: true });
+  await inputDocument("# テスト原稿\n\n本文");
+  await saveNow();
+  const note = (await api.list())[0]!;
+  assert.equal((await api.folders()).assignments[note.id], folder);
+  await click("ノート一覧");
+  const move = host.querySelector<HTMLSelectElement>('[aria-label="テスト原稿 の移動先"]')!;
+  await act(async () => {
+    move.value = "root";
+    move.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  assert.equal((await api.folders()).assignments[note.id], undefined);
+  assert.equal(host.querySelectorAll(".folder-row").length, 0);
+  await act(async () => {
+    scope().value = "root";
+    scope().dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  assert.equal(host.querySelectorAll(".folder-row").length, 1);
 });

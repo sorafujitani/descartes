@@ -8,6 +8,7 @@ export type RequestReport = {
 };
 
 export function operationOf(path: string, method: string) {
+  if (path === "/api/folders") return "folders";
   if (path === "/api/search") return "search";
   if (path === "/api/docs") return method === "POST" ? "create" : "list";
   if (path.startsWith("/api/docs/")) {

@@ -90,7 +90,11 @@ import SwiftUI
   /// The editor page showing this notebook (see Editor.swift).
   let editor = EditorBridge()
   var timing = Timing()
-  private let store: Store
+  let folders: FolderLibrary
+  @Published var searchBodies = false
+  @Published var folderScope = ""
+  @Published private(set) var newFolder: String?
+  private let store: (String, Document?, String?) async throws -> Document
   private let lister: Lister
   private let getter: Getter
   private let pinner: Pinner
@@ -118,7 +122,9 @@ import SwiftUI
     noteCacheDirectory: URL? = nil, draftDirectory: URL? = nil
   ) {
     self.demo = demo
-    self.store = store ?? { try await API(demo: demo).save($0, base: $1) }
+    folders = FolderLibrary(demo: demo)
+    if let store { self.store = { text, base, _ in try await store(text, base) } }
+    else { self.store = { try await API(demo: demo).save($0, base: $1, folder: $2) } }
     self.lister = lister ?? { try await API(demo: demo).list(etag: $0) }
     self.getter = getter ?? { try await API(demo: demo).get($0) }
     self.pinner = pinner ?? { try await API(demo: demo).pin($0, pinned: $1) }
@@ -163,7 +169,7 @@ import SwiftUI
       if inFlight == nil { discardCurrentDraft() }
       return
     }
-    let draft = NotebookDraft(token: draftToken, id: base?.id, base: base, markdown: text)
+    let draft = NotebookDraft(token: draftToken, id: base?.id, base: base, markdown: text, folder: newFolder)
     if !draftStore.save(draft) && (message.isEmpty || message == "保存しました") {
       message = "このMacに下書きを保存できませんでした"
     }
@@ -230,6 +236,7 @@ import SwiftUI
     dirtySince = nil
     paused = false
     base = document
+    newFolder = nil
     suppressDraftPersistence = true
     text = textOverride ?? document?.markdown ?? "# "
     suppressDraftPersistence = false
@@ -245,11 +252,22 @@ import SwiftUI
       open(id)
     }
   }
+  func reconcileFolders(_ state: FolderState) {
+    if folderScope != "root" && !folderScope.isEmpty && !state.folders.contains(where: { $0.id == folderScope }) {
+      folderScope = ""
+    }
+    if let newFolder, !state.folders.contains(where: { $0.id == newFolder }) {
+      self.newFolder = nil
+      persistCurrentDraft()
+    }
+  }
   func new() {
+    let destination = folderScope
     whenSaved { [self] in
       picking = false
       message = ""
       load(nil)
+      newFolder = folders.state.folders.first(where: { $0.id == destination })?.id
     }
   }
   func browse() {
@@ -441,6 +459,7 @@ import SwiftUI
     guard !busy, !dirty, !saving, draftStore.all().contains(draft) else { return false }
     // Retain the acknowledged SHA, not the SHA of a newer copy shown on screen.
     load(draft.base, textOverride: draft.markdown)
+    newFolder = draft.folder
     draftToken = draft.token
     paused = true
     recoverableDrafts.removeAll { $0.token == draft.token }
@@ -595,7 +614,8 @@ import SwiftUI
         inFlight = draft
         again = false
         do {
-          var document = try await store(draft, original)
+          var document = try await store(draft, original, newFolder)
+          if original == nil, let newFolder { folders.created(document.id, in: newFolder) }
           if !document.pinned, original?.id == document.id, original?.pinned == true {
             document.pinned = true
           }
@@ -604,6 +624,7 @@ import SwiftUI
           guard owner == revision else { return true }
           // The response acknowledges only the submitted snapshot, never newer keystrokes.
           base = document
+          newFolder = nil
           inFlight = nil
           message = explicit && !busy ? "保存しました" : ""
           UserDefaults.standard.set(document.id.uuidString, forKey: lastKey)

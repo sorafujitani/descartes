@@ -1,5 +1,7 @@
 // Separate entrypoint: no secrets, GitHub access, or persistent storage.
 import {
+  emptyFolders,
+  inFolder,
   titleOf,
   matchDocument,
   rankResults,
@@ -7,9 +9,11 @@ import {
   type Document,
   type SearchResult,
 } from "@descartes/shared";
+import { applyFolderChange } from "../src/folders.ts";
 import { fail, type Repository } from "../src/repository.ts";
 import { createApi } from "../src/routes.ts";
 export function memoryStore(): Repository {
+  const folders = emptyFolders();
   const docs = new Map<string, Document>(),
     pins = new Set<string>(),
     images = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -23,29 +27,40 @@ export function memoryStore(): Repository {
       const items = Array.from(docs.values(), ({ id, title }) => withPin({ id, title }));
       return { items: items.slice(cursor), next: null };
     },
-    async search(query, cursor = 0) {
+    async folders() {
+      return structuredClone(folders);
+    },
+    async changeFolder(change) {
+      if (change.type === "move" && !docs.has(change.id)) fail(404, "Not found.");
+      applyFolderChange(folders, change);
+      return structuredClone(folders);
+    },
+    async search(query, cursor = 0, folder) {
       const terms = searchTerms(query);
-      const page = [...docs.values()].slice(cursor, cursor + 32);
+      const scoped = [...docs.values()].filter((doc) => inFolder(folders, doc.id, folder));
+      const page = scoped.slice(cursor, cursor + 32);
       return {
         items: rankResults(
           page
             .map((doc) => matchDocument(doc.id, doc.title, doc.markdown, terms, pins.has(doc.id)))
             .filter((result): result is SearchResult => result !== undefined),
         ),
-        next: cursor + page.length < docs.size ? cursor + page.length : null,
+        next: cursor + page.length < scoped.length ? cursor + page.length : null,
       };
     },
     async get(id) {
       const doc = docs.get(id) ?? fail(404, "Not found.");
       return withPin(doc);
     },
-    async save(id, markdown, sha) {
+    async save(id, markdown, sha, folder) {
       if (docs.get(id)?.sha !== sha)
         fail(409, "保存が競合しました。下書きをコピーして最新版を開いてください。");
       const version = Array.from(crypto.getRandomValues(new Uint8Array(20)), (x) =>
         x.toString(16).padStart(2, "0"),
       ).join("");
       const doc = { id, markdown, title: titleOf(markdown), sha: version };
+      if (!sha && folder)
+        applyFolderChange(folders, { type: "move", id, previous: "root", folder });
       docs.set(id, doc);
       return withPin(doc);
     },
@@ -54,6 +69,7 @@ export function memoryStore(): Repository {
       if (current.sha !== sha)
         fail(409, "ノートが更新されています。開き直してから削除してください。");
       docs.delete(id);
+      delete folders.assignments[id];
       pins.delete(id);
     },
     async pin(id, pinned) {

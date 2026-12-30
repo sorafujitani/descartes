@@ -14,6 +14,12 @@ Descartes is a personal Markdown notebook for the web, mobile, and macOS. It sav
 - Both clients keep unconfirmed edits locally and offer recovery after an interruption. The browser uses site storage; the Mac stores owner-only files under Application Support, separated by API origin. Recovery is best effort, not a backup: very recent edits, oversized drafts, unavailable storage and clearing app data can prevent recovery. Use only on a trusted device.
 - Install the web app on your phone from the browser menu. On iOS, use **Add to Home Screen**. The app needs a network connection.
 
+## Folders
+
+Open the note switcher with **⌘P** or the note title. Use **＋ フォルダ** to create a folder. Select a folder to search within it, or **すべて** to search across folders. Enable **本文も検索** to include the note body. A new note (**⌘N**) uses the folder selected when it was created. Move an existing note using the folder menu beside its title.
+
+Folders have one level. Select a custom folder to rename or delete it. Deleting a folder returns its notes to **メモ**, the default location for unfiled notes. Folder names and assignments live in `docs/folders.json` in the private notebook repository. Moving a note keeps its ID, Markdown, image links and pins unchanged. Folders organize notes and have no effect on who can read them.
+
 ## Quick start
 
 Use the Node.js version in [`.node-version`](.node-version) and pnpm 12.21.0. From the repository root:

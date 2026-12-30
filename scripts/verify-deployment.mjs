@@ -84,6 +84,13 @@ async function get(path, operation) {
   return response.json();
 }
 
+const folders = await get("/api/folders", "folders");
+if (
+  !Array.isArray(folders.folders) ||
+  !folders.assignments ||
+  typeof folders.assignments !== "object"
+)
+  throw new Error("Invalid folder list.");
 const list = await get("/api/docs?cursor=0", "list");
 if (!Array.isArray(list.items)) throw new Error("Invalid title page.");
 if (list.items[0]) {

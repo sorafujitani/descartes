@@ -6,9 +6,13 @@ private final class PickerSearchFieldCell: NSSearchFieldCell {
     let rect = super.searchTextRect(forBounds: bounds)
     // drawingRect already delegates here; don't apply a second inset there.
     // Use AppKit's actual button geometry, including the standard clear button.
-    let leading = searchButtonCell == nil ? rect.minX
+    let leading =
+      searchButtonCell == nil
+      ? rect.minX
       : max(rect.minX, searchButtonRect(forBounds: bounds).maxX)
-    let trailing = cancelButtonCell == nil ? rect.maxX
+    let trailing =
+      cancelButtonCell == nil
+      ? rect.maxX
       : min(rect.maxX, cancelButtonRect(forBounds: bounds).minX)
     let x = min(bounds.maxX, max(bounds.minX, leading))
     return NSRect(x: x, y: rect.minY, width: max(0, trailing - x), height: rect.height)
@@ -80,9 +84,24 @@ struct SearchInput: NSViewRepresentable {
 
 struct PickerSheet: View {
   @ObservedObject var book: Notebook
+  @ObservedObject var folders: FolderLibrary
   @State private var selection: UUID?
+  @State private var results = [Summary]()
+  @State private var searching = false
+  @State private var searchError = ""
+  init(book: Notebook) {
+    self.book = book
+    folders = book.folders
+  }
+  private var searchText: String {
+    book.searchBodies ? book.query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+  }
   var rows: [Summary] {
-    book.query.isEmpty ? book.items : Self.filter(book.items, query: book.query)
+    let source = searchText.isEmpty ? book.items : results
+    let scoped =
+      book.folderScope.isEmpty
+      ? source : source.filter { folders.state.includes($0.id, in: book.folderScope) }
+    return !searchText.isEmpty || book.query.isEmpty ? scoped : Self.filter(scoped, query: book.query)
   }
   static func filter(_ items: [Summary], query: String) -> [Summary] {
     // The title list is already alphabetized. A stable partition preserves that order
@@ -108,41 +127,65 @@ struct PickerSheet: View {
     let current = self.current(in: rows)
     return VStack(alignment: .leading, spacing: 12) {
       Text("文書を開く").font(.headline).foregroundStyle(Color(nsColor: Theme.text))
-      SearchInput(
-        query: $book.query, move: { step($0, in: rows) },
-        open: { if let id = self.current(in: rows) { book.open(id) } },
-        cancel: { book.picking = false }
-      )
-      .frame(height: 30).padding(6).background(
-        Color(nsColor: Theme.code).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+      FolderBar(book: book, library: folders)
+      HStack {
+        SearchInput(
+          query: $book.query, move: { step($0, in: rows) },
+          open: { if let id = self.current(in: rows) { book.open(id) } },
+          cancel: { book.picking = false }
+        )
+        .frame(height: 30).padding(6).background(
+          Color(nsColor: Theme.code).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+        Toggle("本文も検索", isOn: $book.searchBodies).toggleStyle(.checkbox).fixedSize()
+      }
+      if !searchError.isEmpty { Text(searchError).font(.caption).foregroundStyle(.red) }
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(spacing: 3) {
             ForEach(rows) { row in
-              Button {
-                book.open(row.id)
-              } label: {
-                HStack {
-                  Image(systemName: row.pinned ? "pin.fill" : "doc.text")
-                    .foregroundStyle(
-                      row.pinned ? Color(nsColor: Theme.accent) : Color(nsColor: Theme.text))
-                  Text(row.title).lineLimit(1)
-                  Spacer()
-                  if row.id == current {
-                    Image(systemName: "return").foregroundStyle(Color(nsColor: Theme.accent))
-                  }
-                }.padding(9).contentShape(Rectangle())
-              }
-              .buttonStyle(.plain).background(
-                row.id == current ? Color(nsColor: Theme.accent).opacity(0.13) : .clear,
-                in: RoundedRectangle(cornerRadius: 7)
-              ).contextMenu {
-                Button(row.pinned ? "ピン留めを解除" : "ピン留め") {
-                  book.setPinned(row.id, pinned: !row.pinned)
-                }.disabled(book.pinning)
+              HStack(spacing: 4) {
+                Button {
+                  book.open(row.id)
+                } label: {
+                  HStack {
+                    Image(systemName: row.pinned ? "pin.fill" : "doc.text")
+                      .foregroundStyle(
+                        row.pinned ? Color(nsColor: Theme.accent) : Color(nsColor: Theme.text))
+                    Text(row.title).lineLimit(1)
+                    Spacer()
+                    if row.id == current {
+                      Image(systemName: "return").foregroundStyle(Color(nsColor: Theme.accent))
+                    }
+                  }.padding(9).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).background(
+                  row.id == current ? Color(nsColor: Theme.accent).opacity(0.13) : .clear,
+                  in: RoundedRectangle(cornerRadius: 7)
+                ).contextMenu {
+                  Button(row.pinned ? "ピン留めを解除" : "ピン留め") {
+                    book.setPinned(row.id, pinned: !row.pinned)
+                  }.disabled(book.pinning)
+                }
+                if !folders.state.folders.isEmpty {
+                  Picker(
+                    "移動先",
+                    selection: Binding(
+                      get: { folders.state.location(row.id) },
+                      set: {
+                        folders.change(
+                          FolderChange(
+                            type: "move", id: row.id.uuidString.lowercased(),
+                            previous: folders.state.location(row.id), folder: $0), for: book)
+                      })
+                  ) {
+                    Text("メモ").tag("root")
+                    ForEach(folders.state.folders) { Text($0.name).tag($0.id) }
+                  }.labelsHidden().pickerStyle(.menu).controlSize(.small)
+                    .frame(width: 105).disabled(folders.saving).help("フォルダを移動")
+                }
               }.id(row.id)
             }
-            if rows.isEmpty && !book.busy && !book.refreshing {
+            if rows.isEmpty && !book.busy && !book.refreshing && !searching {
               Text("該当する文書はありません").font(.callout).foregroundStyle(.secondary).padding()
             }
           }
@@ -150,13 +193,32 @@ struct PickerSheet: View {
       }
       if !book.message.isEmpty { Text(book.message).font(.caption) }
       HStack {
-        Text(book.busy || book.refreshing && book.items.isEmpty ? "通信中…" : "↑ ↓ 選択　↩ 開く")
+        Button("＋ 新規ノート") { book.new() }.keyboardShortcut("n").disabled(folders.saving)
+        Text(
+          searching || book.busy || book.refreshing && book.items.isEmpty ? "通信中…" : "↑ ↓ 選択　↩ 開く")
         Spacer()
         Button("Esc 閉じる") { book.picking = false }.buttonStyle(.plain).keyboardShortcut(
           .cancelAction)
       }
       .font(.caption).foregroundStyle(Color(nsColor: Theme.muted))
-    }.padding(18).frame(width: 420, height: 320).foregroundStyle(Color(nsColor: Theme.text))
+    }.padding(18).frame(width: 440, height: 410).foregroundStyle(Color(nsColor: Theme.text))
       .background(GlassSurface()).onChange(of: book.query) { selection = nil }
+      .onChange(of: book.folderScope) { selection = nil }
+      .task(id: [searchText, book.folderScope, folders.saving.description]) {
+        results = []
+        searchError = ""
+        searching = !searchText.isEmpty
+        guard searching else { return }
+        do {
+          try await Task.sleep(for: .milliseconds(200))
+          let matches = try await API(demo: book.demo).search(searchText, scope: book.folderScope)
+          try Task.checkCancellation()
+          results = matches
+        } catch {
+          if Task.isCancelled { return }
+          searchError = error.localizedDescription
+        }
+        searching = false
+      }
   }
 }

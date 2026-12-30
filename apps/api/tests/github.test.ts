@@ -788,3 +788,34 @@ test("a write without a valid GitHub version never publishes an unconfirmed note
   assert.deepEqual(await store.list(0), { items: [], next: null });
   assert.equal(treeReads, 2);
 });
+
+test("folder membership persists across eviction, filters before the search limit and preserves note SHAs", async () => {
+  const { store, fresh, docs } = fixture(65, () => ({}), new SqliteStorage());
+  const state = await store.changeFolder({ type: "create", name: "ブログ" });
+  const folder = state.folders[0]!.id;
+  const id = idOf(64);
+  const original = docs.get(id);
+  await store.changeFolder({ type: "move", id, folder, previous: "root" });
+  const again = fresh();
+  assert.equal((await again.folders()).assignments[id], folder);
+  assert.deepEqual(
+    (await again.search("performance", 0, folder)).items.map((item) => item.id),
+    [id],
+  );
+  assert.equal(
+    (await again.search("performance", 0, "root")).items.some((item) => item.id === id),
+    false,
+  );
+  await assert.rejects(again.changeFolder({ type: "move", id, folder: "root", previous: "root" }), {
+    status: 409,
+  });
+  await again.changeFolder({ type: "rename", id: folder, name: "記事", previous: "ブログ" });
+  await assert.rejects(again.changeFolder({ type: "delete", id: folder, previous: "ブログ" }), {
+    status: 409,
+  });
+  await again.changeFolder({ type: "delete", id: folder, previous: "記事" });
+  assert.deepEqual(await store.folders(), { folders: [], assignments: {} });
+  assert.deepEqual(docs.get(id), original);
+  await assert.rejects(again.save(idOf(80), "# Missing", undefined, folder), { status: 409 });
+  assert.equal(docs.has(idOf(80)), false);
+});

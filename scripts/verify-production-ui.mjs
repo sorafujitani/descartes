@@ -99,6 +99,8 @@ try {
       const request = route.request();
       const url = new URL(request.url());
       if (url.origin !== "http://notebook.test") return route.abort();
+      if (url.pathname === "/api/folders")
+        return route.fulfill({ json: { folders: [], assignments: {} } });
       if (url.pathname.startsWith("/api/")) {
         if (request.method() === "PUT") {
           const update = request.postDataJSON();

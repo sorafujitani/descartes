@@ -7,6 +7,7 @@ export type LocalDraft = {
   markdown: string;
   updatedAt: number;
   base?: DraftBase;
+  folder?: string;
 };
 
 const storageKey = "noteDrafts";
@@ -40,6 +41,8 @@ function isDraft(value: unknown): value is LocalDraft {
     typeof value.updatedAt === "number" &&
     Number.isSafeInteger(value.updatedAt) &&
     value.updatedAt > 0 &&
+    (value.folder === undefined ||
+      (typeof value.folder === "string" && validId.test(value.folder))) &&
     (value.base === undefined || isBase(value.base))
   );
 }
@@ -94,13 +97,13 @@ function baseOf(doc: Document): DraftBase {
 }
 
 /** Stores the latest text without ever replacing a server note. */
-export function saveDraft(key: string, markdown: string, base?: Document) {
+export function saveDraft(key: string, markdown: string, base?: Document, folder?: string) {
   if (!key || markdown.length > MAX_MARKDOWN) return;
   const next: LocalDraft = {
     key,
     markdown,
     updatedAt: Date.now(),
-    ...(base ? { base: baseOf(base) } : {}),
+    ...(base ? { base: baseOf(base) } : folder ? { folder } : {}),
   };
   const others = readDrafts().filter((draft) => draft.key !== key);
   const drafts = [next, ...others].slice(0, MAX_DRAFTS);

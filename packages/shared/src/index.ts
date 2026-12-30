@@ -1,5 +1,15 @@
 import { rankResults } from "./search.ts";
 
+export type Folder = { id: string; name: string };
+export type Folders = { folders: Folder[]; assignments: Record<string, string> };
+export type FolderChange =
+  | { type: "create"; name: string }
+  | { type: "rename"; id: string; name: string; previous: string }
+  | { type: "delete"; id: string; previous: string }
+  | { type: "move"; id: string; folder: string; previous: string };
+export const emptyFolders = (): Folders => ({ folders: [], assignments: {} });
+export const inFolder = (state: Folders, id: string, folder?: string) =>
+  !folder || (state.assignments[id] ?? "root") === folder;
 export type Summary = { id: string; title: string; pinned?: boolean };
 export type Document = Summary & { markdown: string; sha: string };
 export type Page<T> = { items: T[]; next: number | null };
@@ -136,10 +146,17 @@ export function client(
           Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.title.localeCompare(b.title),
       );
     },
-    async search(query: string, signal?: AbortSignal, onPage?: (items: SearchResult[]) => void) {
+    async search(
+      query: string,
+      signal?: AbortSignal,
+      onPage?: (items: SearchResult[]) => void,
+      folder?: string,
+    ) {
       let items: SearchResult[] = [];
       for await (const page of readPages<SearchResult>(
-        "search?q=" + encodeURIComponent(query),
+        "search?q=" +
+          encodeURIComponent(query) +
+          (folder ? "&folder=" + encodeURIComponent(folder) : ""),
         signal,
       )) {
         const merged = new Map([...items, ...page].map((item) => [item.id, item]));
@@ -157,9 +174,13 @@ export function client(
     save(
       markdown: string,
       base?: Pick<Document, "id" | "sha">,
-      options: { keepalive?: boolean } = {},
+      options: { keepalive?: boolean; folder?: string | undefined } = {},
     ) {
-      const body = JSON.stringify({ markdown, sha: base?.sha });
+      const body = JSON.stringify({
+        markdown,
+        sha: base?.sha,
+        folder: base ? undefined : options.folder,
+      });
       const keepalive = options.keepalive && new TextEncoder().encode(body).length <= 60 * 1024;
       return request<Document>(base ? "docs/" + encodeURIComponent(base.id) : "docs", {
         method: base ? "PUT" : "POST",
@@ -198,6 +219,13 @@ export function client(
         method: "DELETE",
         headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
         body: JSON.stringify({ sha }),
+      }),
+    folders: () => request<Folders>("folders"),
+    changeFolder: (change: FolderChange) =>
+      request<Folders>("folders", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Descartes-Write": "1" },
+        body: JSON.stringify(change),
       }),
     pin: (id: string, pinned: boolean) =>
       request<PinState>("docs/" + encodeURIComponent(id) + "/pin", {

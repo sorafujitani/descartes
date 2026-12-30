@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import {
+  inFolder,
   messageOf,
   normalizeSearch,
   rankResults,
@@ -18,6 +19,7 @@ import {
   type Summary,
 } from "@descartes/shared";
 
+import { FolderBar, type FolderControls } from "./Folders";
 import { recentNotes } from "./recentNotes";
 
 type Row = Summary & { snippet?: string };
@@ -29,8 +31,10 @@ const PaletteRow = memo(function PaletteRow({
   current,
   onHover,
   onChoose,
+  folders,
 }: {
   doc: Row;
+  folders: FolderControls | undefined;
   index: number;
   active: boolean;
   current: boolean;
@@ -38,7 +42,7 @@ const PaletteRow = memo(function PaletteRow({
   onChoose: (id: string) => void;
 }) {
   return (
-    <li>
+    <li className="folder-row">
       <button
         type="button"
         data-index={index}
@@ -69,11 +73,34 @@ const PaletteRow = memo(function PaletteRow({
         </span>
         {doc.snippet && <small className="search-snippet">{doc.snippet}</small>}
       </button>
+      {!!folders?.state.folders.length && (
+        <select
+          aria-label={doc.title + " の移動先"}
+          value={folders.state.assignments[doc.id] ?? "root"}
+          disabled={folders.saving}
+          onChange={(event) =>
+            void folders.change({
+              type: "move",
+              id: doc.id,
+              folder: event.target.value,
+              previous: folders.state.assignments[doc.id] ?? "root",
+            })
+          }
+        >
+          <option value="root">メモ</option>
+          {folders.state.folders.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+      )}
     </li>
   );
 });
 type Props = {
   api: ReturnType<typeof client>;
+  folders?: FolderControls;
   docs: Summary[];
   currentId?: string | undefined;
   open: boolean;
@@ -126,6 +153,17 @@ export const NotePalette = memo(function NotePalette({ open, ...props }: Props) 
     <dialog
       ref={dialog}
       className="palette"
+      onKeyDown={(event) => {
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          event.key.toLowerCase() === "n" &&
+          !event.nativeEvent.isComposing
+        ) {
+          event.preventDefault();
+          props.onSelect();
+          onClose();
+        }
+      }}
       aria-label="ノート一覧"
       onClose={onClose}
       onClick={(event) => {
@@ -142,6 +180,7 @@ export const NotePalette = memo(function NotePalette({ open, ...props }: Props) 
 // Each opening gets a fresh query, selection and request lifetime. Only the search mode persists.
 function PaletteSearch({
   api,
+  folders,
   docs,
   currentId,
   error,
@@ -166,9 +205,14 @@ function PaletteSearch({
   const [active, setActive] = useState(0);
   const [recent] = useState(recentNotes);
   const deferred = useDeferredValue(query);
+  const scope = folders?.scope;
+  const groups = folders?.state;
   const indexed = useMemo(
-    () => docs.map((doc) => ({ doc, text: normalizeSearch(doc.title) })),
-    [docs],
+    () =>
+      docs
+        .filter((doc) => !groups || inFolder(groups, doc.id, scope))
+        .map((doc) => ({ doc, text: normalizeSearch(doc.title) })),
+    [docs, groups, scope],
   );
   const pinnedIds = useMemo(
     () => new Set(docs.filter((doc) => doc.pinned).map((doc) => doc.id)),
@@ -217,7 +261,7 @@ function PaletteSearch({
     const timer = setTimeout(() => onPreview(highlighted), 150);
     return () => clearTimeout(timer);
   }, [highlighted, onPreview]);
-  useEffect(() => setActive(0), [deferred, fullText]);
+  useEffect(() => setActive(0), [deferred, fullText, scope, groups]);
   useEffect(() => {
     list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
@@ -232,9 +276,14 @@ function PaletteSearch({
     setSearchDone(false);
     const timer = setTimeout(async () => {
       try {
-        const result = await api.search(query, controller.signal, (items) => {
-          if (!controller.signal.aborted) setMatches(items);
-        });
+        const result = await api.search(
+          query,
+          controller.signal,
+          (items) => {
+            if (!controller.signal.aborted) setMatches(items);
+          },
+          scope,
+        );
         if (!controller.signal.aborted) setMatches(result.items);
       } catch (error) {
         if (!controller.signal.aborted) setSearchError(messageOf(error));
@@ -246,7 +295,7 @@ function PaletteSearch({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [api, query, fullText, revision]);
+  }, [api, query, fullText, revision, scope, groups]);
   const choose = useCallback(
     (id?: string) => {
       onSelect(id);
@@ -305,6 +354,8 @@ function PaletteSearch({
           本文も検索
         </label>
       </div>
+      {folders && <FolderBar controls={folders} focus={() => field.current?.focus()} />}
+      {folders?.error && <p role="alert">{folders.error}</p>}
       <ul ref={list} className="palette-list" aria-label="ノート">
         {sections.map((section) => (
           <li key={section.label || "results"}>
@@ -316,6 +367,7 @@ function PaletteSearch({
                   <PaletteRow
                     key={doc.id}
                     doc={doc}
+                    folders={folders}
                     index={index}
                     active={index === active}
                     current={currentId === doc.id}

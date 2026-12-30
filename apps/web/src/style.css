@@ -219,8 +219,12 @@ dialog kbd,
   max-width: none;
   top: var(--palette-viewport-top, 0px);
   bottom: auto;
-  max-height: min(34rem, calc(var(--palette-viewport-height, 100vh) - 6rem));
-  margin: 4.5rem auto auto;
+  --palette-offset: clamp(0.5rem, calc(var(--palette-viewport-height, 100vh) - 22rem), 4.5rem);
+  max-height: min(
+    34rem,
+    calc(var(--palette-viewport-height, 100vh) - var(--palette-offset) - 1rem)
+  );
+  margin: var(--palette-offset) auto auto;
   padding: 0;
   overflow: hidden;
   flex-direction: column;
@@ -339,4 +343,56 @@ dialog kbd,
   .palette-footer small {
     display: none;
   }
+}
+
+.folder-bar,
+.palette-list .folder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.folder-bar {
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--color-border);
+}
+.folder-bar select,
+.folder-row select {
+  font: inherit;
+  color: var(--color-text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.2rem;
+  cursor: pointer;
+}
+.palette select option {
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+.folder-bar select,
+.folder-bar input {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-accent);
+}
+.folder-bar input {
+  padding: 0.35rem;
+}
+.folder-bar button,
+.folder-bar select {
+  font-size: 0.83rem;
+  padding: 0.4rem;
+  white-space: nowrap;
+}
+.folder-row select {
+  max-width: 32%;
+  font-size: 0.78rem;
+}
+.folder-row button {
+  flex: 1;
+  min-width: 0;
+}
+.folder-row select:hover,
+.folder-bar select:hover {
+  border-color: var(--color-accent);
 }

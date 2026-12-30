@@ -136,9 +136,10 @@ struct API {
   }
   private func exchange(
     _ path: String, method: String = "GET", body: Data? = nil, cursor: Int? = nil,
-    etag: String? = nil
+    etag: String? = nil, query: [URLQueryItem] = []
   ) async throws -> (Data, HTTPURLResponse) {
     var url = origin.appending(path: "api/" + path)
+    if !query.isEmpty { url.append(queryItems: query) }
     if let cursor { url.append(queryItems: [.init(name: "cursor", value: String(cursor))]) }
     var req = URLRequest(url: url)
     // Never answer from or revalidate through a local cache: a conditional request must reach
@@ -226,14 +227,42 @@ struct API {
       body: JSONEncoder().encode(Deletion(sha: document.sha)))
     guard result.deleted else { throw Problem("ノートを削除できませんでした。") }
   }
-  func save(_ markdown: String, base: Document?) async throws -> Document {
+  func folders(_ change: FolderChange? = nil) async throws -> FolderState {
+    if let change {
+      return try await request("folders", method: "PUT", body: JSONEncoder().encode(change))
+    }
+    return try await request("folders")
+  }
+  func search(_ text: String, scope: String) async throws -> [Summary] {
+    struct Page: Decodable {
+      let items: [Summary]
+      let next: Int?
+    }
+    var query = [URLQueryItem(name: "q", value: text)]
+    if !scope.isEmpty { query.append(.init(name: "folder", value: scope)) }
+    var cursor = 0
+    var items = [Summary]()
+    var seen = Set<UUID>()
+    while true {
+      try Task.checkCancellation()
+      let (data, _) = try await exchange("search", cursor: cursor, query: query)
+      let page = try JSONDecoder().decode(Page.self, from: data)
+      items += page.items.filter { seen.insert($0.id).inserted }
+      guard let next = page.next else { return items }
+      guard next > cursor else { throw Problem("Invalid cursor.") }
+      cursor = next
+    }
+  }
+  func save(_ markdown: String, base: Document?, folder: String? = nil) async throws -> Document {
     struct Edit: Encodable {
       let markdown: String
       let sha: String?
+      let folder: String?
     }
     return try await request(
       base.map { "docs/" + $0.id.uuidString.lowercased() } ?? "docs",
       method: base == nil ? "POST" : "PUT",
-      body: JSONEncoder().encode(Edit(markdown: markdown, sha: base?.sha)))
+      body: JSONEncoder().encode(
+        Edit(markdown: markdown, sha: base?.sha, folder: base == nil ? folder : nil)))
   }
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { client, shortcutHelp, titleOf } from "@descartes/shared";
+import { useFolders } from "./Folders";
 import { NotePalette } from "./NotePalette";
 import { NoteView } from "./NoteView";
 import { EditToolbar } from "./EditToolbar";
@@ -16,6 +17,8 @@ export function App({
   /** A note to open; `null` starts a new one. Unset: ?doc=, or else the most recent note. */
   initialId?: string | null;
 }) {
+  const [picking, setPicking] = useState(false);
+  const folders = useFolders(api, picking);
   const {
     area,
     current,
@@ -29,14 +32,19 @@ export function App({
     dismissError,
     updateNote,
     save,
-    switchTo,
+    switchTo: switchNote,
+    newFolder,
     togglePin,
     deleteNote,
     uploadImage,
     currentPinned,
     palette,
-  } = useNoteSession(api, requestedId);
-  const [picking, setPicking] = useState(false);
+  } = useNoteSession(api, requestedId, folders.loaded ? folders.state : undefined);
+  const switchTo = (id?: string) =>
+    switchNote(id, !id && folders.scope && folders.scope !== "root" ? folders.scope : undefined);
+  const folderName = folders.state.folders.find(
+    (f) => f.id === (current ? folders.state.assignments[current.id] : newFolder),
+  )?.name;
   const upload = useRef<HTMLInputElement>(null);
   const finder = useRef<HTMLInputElement>(null);
   const help = useRef<HTMLDialogElement>(null);
@@ -90,7 +98,10 @@ export function App({
               strokeLinecap="round"
             />
           </svg>
-          <span className="note-title">{title || "新規ノート"}</span>
+          <span className="note-title">
+            {folderName && <small>{folderName} / </small>}
+            {title || "新規ノート"}
+          </span>
         </button>
         <div className="topbar-actions">
           {finding && (
@@ -246,7 +257,13 @@ export function App({
           </button>
         </div>
       )}
-      <NotePalette {...palette} open={picking} onClose={closePalette} onSelect={switchTo} />
+      <NotePalette
+        {...palette}
+        folders={folders}
+        open={picking}
+        onClose={closePalette}
+        onSelect={switchTo}
+      />
       <dialog ref={help} aria-label="ショートカット">
         <h2>ショートカット</h2>
         <ul>

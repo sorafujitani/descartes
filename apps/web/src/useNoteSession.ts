@@ -46,7 +46,11 @@ function fetched(doc: Promise<Document>, id: string, signal?: AbortSignal) {
 }
 
 /** Owns the open note, from local recovery through server verification and saves. */
-export function useNoteSession(api: ReturnType<typeof client>, requestedId?: string | null) {
+export function useNoteSession(
+  api: ReturnType<typeof client>,
+  requestedId?: string | null,
+  folders?: import("@descartes/shared").Folders,
+) {
   const [initialId] = useState(() =>
     requestedId !== undefined ? requestedId : (defaultId ?? recentNotes()[0] ?? null),
   );
@@ -73,6 +77,17 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
     latest.current = next;
     setNote(next);
   }
+  useEffect(() => {
+    const draft = latest.current;
+    if (
+      folders &&
+      !draft.base &&
+      draft.folder &&
+      !folders.folders.some((f) => f.id === draft.folder)
+    ) {
+      publish({ ...draft, folder: undefined });
+    }
+  }, [folders, note.folder]);
   const [busy, setBusy] = useState(Boolean(initialId && !cached)),
     [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -123,14 +138,15 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
     base?: Document,
     text = base?.markdown ?? blank,
     draftKey = base ? draftKeyForNote(base.id) : newDraftKey(),
+    folder?: string,
   ) {
     if (base) rememberNote(base.id);
     verified.current = undefined;
     startSession();
-    publish({ base, text, draftKey, session: latest.current.session + 1 });
+    publish({ base, text, draftKey, folder, session: latest.current.session + 1 });
   }
-  function select(doc?: Document) {
-    show(doc);
+  function select(doc?: Document, folder?: string) {
+    show(doc, undefined, undefined, folder);
     try {
       const url = new URL(location.href);
       if (doc) url.searchParams.set("doc", doc.id);
@@ -161,9 +177,9 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
     const base = asNew || stale ? undefined : doc;
     const nextKey = base ? draftKeyForNote(base.id) : newDraftKey();
     if (nextKey !== draft.key) {
-      if (saveDraft(nextKey, draft.markdown, base)) clearDraft(draft.key);
+      if (saveDraft(nextKey, draft.markdown, base, draft.folder)) clearDraft(draft.key);
     }
-    show(base, draft.markdown, nextKey);
+    show(base, draft.markdown, nextKey, draft.folder);
     pause(
       stale || asNew
         ? "元のノートとは別に復元しました。⌘S で新規保存できます。"
@@ -261,7 +277,7 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
     });
     return Promise.race([editor.uploaded(), late]).finally(() => clearTimeout(timer));
   }
-  function switchTo(id?: string) {
+  function switchTo(id?: string, folder?: string) {
     if (operation.current) return;
     void run(async () => {
       // Images being uploaded are inserted first. Then save before leaving; ask only when the
@@ -288,7 +304,7 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
         considerDraftForNote(fresh);
       } else {
         clearDraft(leavingKey);
-        select();
+        select(undefined, folder);
         offerNewDraft();
       }
     });
@@ -414,6 +430,7 @@ export function useNoteSession(api: ReturnType<typeof client>, requestedId?: str
     deleteNote,
     uploadImage,
     currentPinned,
+    newFolder: note.folder,
     palette: {
       api,
       docs,
