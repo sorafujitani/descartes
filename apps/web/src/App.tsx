@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { client, shortcutHelp, titleOf } from "@descartes/shared";
-import { useFolders } from "./Folders";
+import { FolderIcon, NoteFolderMenu, useFolders } from "./Folders";
 import { NotePalette } from "./NotePalette";
 import { NoteView } from "./NoteView";
 import { EditToolbar } from "./EditToolbar";
@@ -18,7 +18,8 @@ export function App({
   initialId?: string | null;
 }) {
   const [picking, setPicking] = useState(false);
-  const folders = useFolders(api, picking);
+  const [moving, setMoving] = useState(false);
+  const folders = useFolders(api, picking || moving);
   const {
     area,
     current,
@@ -33,18 +34,17 @@ export function App({
     updateNote,
     save,
     switchTo: switchNote,
-    newFolder,
+    noteFolder,
+    moveNote,
     togglePin,
     deleteNote,
     uploadImage,
     currentPinned,
     palette,
-  } = useNoteSession(api, requestedId, folders.loaded ? folders.state : undefined);
+  } = useNoteSession(api, requestedId, folders);
   const switchTo = (id?: string) =>
     switchNote(id, !id && folders.scope && folders.scope !== "root" ? folders.scope : undefined);
-  const folderName = folders.state.folders.find(
-    (f) => f.id === (current ? folders.state.assignments[current.id] : newFolder),
-  )?.name;
+  const folderName = folders.state.folders.find((f) => f.id === noteFolder)?.name;
   const upload = useRef<HTMLInputElement>(null);
   const finder = useRef<HTMLInputElement>(null);
   const help = useRef<HTMLDialogElement>(null);
@@ -167,6 +167,18 @@ export function App({
               <circle cx="10.5" cy="6" r="1" fill="currentColor" />
             </svg>
           </button>
+          <button
+            type="button"
+            className="icon"
+            title="フォルダを変更"
+            aria-label="フォルダを変更"
+            aria-haspopup="dialog"
+            aria-expanded={moving}
+            disabled={busy}
+            onClick={() => setMoving(true)}
+          >
+            <FolderIcon />
+          </button>
           {current && (
             <button
               type="button"
@@ -256,6 +268,14 @@ export function App({
             ×
           </button>
         </div>
+      )}
+      {moving && (
+        <NoteFolderMenu
+          controls={folders}
+          current={noteFolder}
+          move={moveNote}
+          close={() => setMoving(false)}
+        />
       )}
       <NotePalette
         {...palette}

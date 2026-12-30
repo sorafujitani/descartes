@@ -25,6 +25,9 @@ struct NoteWindow: View {
           .help("ToDoにする／チェックを切り替える (⌘Return)").accessibilityLabel("ToDoにする")
           Button(action: showActions) { Image(systemName: "command") }
             .help("操作とショートカット (⌘K)").accessibilityLabel("操作とショートカット")
+            .popover(isPresented: $book.choosingFolder) {
+              NoteFolderMenu(book: book, library: book.folders)
+            }
           Button {
             appearanceOpen.toggle()
           } label: {
@@ -154,6 +157,7 @@ struct NoteWindow: View {
   @objc func newNote() { book.new() }
   @objc func searchNotes() { book.browse() }
   @objc func saveNote() { book.save() }
+  @objc func chooseFolder() { book.choosingFolder = true }
   @objc func togglePin() {
     guard let window, window.isKeyWindow, window.attachedSheet == nil else { return }
     book.togglePin()
@@ -195,6 +199,9 @@ struct NoteWindow: View {
     book.editor.focus()
   }
   func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    if item.action == #selector(chooseFolder) {
+      return !book.busy && !book.picking && window?.attachedSheet == nil
+    }
     if item.action == #selector(togglePin) {
       item.title = book.isPinned ? "ピン留めを解除" : "ノートをピン留め"
       return book.canPin && window?.isKeyWindow == true && window?.attachedSheet == nil
@@ -248,7 +255,7 @@ struct NoteWindow: View {
       "行末で Delete：次の項目の本文をつなげる",
       "⌘B・⌘I などをもう一度：書式を外す",
       "⌫：行頭の箇条書き・チェック記号をまとめて削除",
-      "文書検索：↑↓で選択、Returnで開く、Escで閉じる",
+      "文書検索：←→でフォルダ、↑↓で選択、Returnで開く、Escで閉じる",
     ] {
       tips.addItem(withTitle: tip, action: nil, keyEquivalent: "")
     }
@@ -287,6 +294,10 @@ struct NoteWindow: View {
     ] {
       file.addItem(withTitle: name, action: action, keyEquivalent: key).target = self
     }
+    let folder = file.addItem(
+      withTitle: "フォルダを変更…", action: #selector(chooseFolder), keyEquivalent: "")
+    folder.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+    folder.target = self
     let pin = file.addItem(
       withTitle: "ノートをピン留め", action: #selector(togglePin), keyEquivalent: "p")
     pin.keyEquivalentModifierMask = [.command, .option]

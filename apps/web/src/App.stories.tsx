@@ -323,30 +323,40 @@ export const ManageFolders: Story = {
     await userEvent.click(await canvas.findByRole("button", { name: "ノート一覧" }));
     const palette = await canvas.findByRole("dialog", { name: "ノート一覧" });
     const view = within(palette);
-    const filter = () => view.getByRole("combobox", { name: "フォルダで絞り込む" });
-    await userEvent.click(view.getByRole("button", { name: "＋ フォルダ" }));
+    const filter = (name: string) => view.getByRole("button", { name, pressed: true });
+    await userEvent.click(view.getByRole("button", { name: "フォルダを新規作成" }));
     await userEvent.type(view.getByRole("textbox", { name: "フォルダ名" }), "ブログ");
     await userEvent.click(view.getByRole("button", { name: "作成" }));
-    await waitFor(() => expect(filter()).toHaveDisplayValue("ブログ"));
+    await waitFor(() => expect(filter("ブログ")).toBeVisible());
     await expect(view.queryByRole("button", { name: "読書ノート" })).toBeNull();
-    await userEvent.selectOptions(filter(), "すべて");
-    await userEvent.selectOptions(
-      view.getByRole("combobox", { name: "読書ノート の移動先" }),
-      "ブログ",
-    );
-    await userEvent.selectOptions(filter(), "ブログ");
+    await expect(view.queryByRole("combobox")).toBeNull();
+    const search = view.getByRole("searchbox");
+    await userEvent.click(search);
+    await userEvent.keyboard("{ArrowRight}");
+    await expect(filter("すべて")).toBeVisible();
+    await userEvent.click(view.getByRole("button", { name: "読書ノート" }));
+    const change = await canvas.findByRole("button", { name: "フォルダを変更" });
+    await waitFor(() => expect(change).toBeEnabled());
+    await userEvent.click(change);
+    const menu = await canvas.findByRole("dialog", { name: "フォルダを変更" });
+    await userEvent.click(await within(menu).findByRole("button", { name: "ブログ" }));
+    await waitFor(() => expect(menu).not.toBeInTheDocument());
+    await userEvent.click(canvas.getByRole("button", { name: "ノート一覧" }));
+    await userEvent.click(await view.findByRole("searchbox"));
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect(filter("ブログ")).toBeVisible();
     await waitFor(() => expect(noteButtons(palette)).toHaveLength(1));
     await expect(noteButtons(palette)[0]).toHaveTextContent("読書ノート");
     await userEvent.click(view.getByRole("button", { name: "名前変更" }));
     await userEvent.clear(view.getByRole("textbox", { name: "フォルダ名" }));
     await userEvent.type(view.getByRole("textbox", { name: "フォルダ名" }), "原稿{Enter}");
-    await waitFor(() => expect(filter()).toHaveDisplayValue("原稿"));
+    await waitFor(() => expect(filter("原稿")).toBeVisible());
     await expect(palette.scrollWidth).toBeLessThanOrEqual(palette.clientWidth);
     const confirm = spyOn(window, "confirm").mockReturnValue(true);
     try {
       await userEvent.click(view.getByRole("button", { name: "フォルダを削除" }));
-      await waitFor(() => expect(filter()).toHaveDisplayValue("すべて"));
-      await userEvent.selectOptions(filter(), "メモ");
+      await waitFor(() => expect(filter("すべて")).toBeVisible());
+      await userEvent.click(view.getByRole("button", { name: "メモ" }));
       await expect(noteButtons(palette)).toHaveLength(3);
     } finally {
       confirm.mockRestore();

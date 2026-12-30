@@ -50,7 +50,32 @@ export function useFolders(api: ReturnType<typeof client>, open: boolean) {
       setSaving(false);
     }
   }
-  return { state, scope, select, change, saving, error, loaded };
+  const destinations = [{ id: "root", name: "メモ" }, ...state.folders];
+  const filters = [{ id: "", name: "すべて" }, ...destinations];
+  function step(offset: number) {
+    if (saving) return;
+    select((current) => {
+      const index = filters.findIndex((folder) => folder.id === current);
+      return filters[(index + offset + filters.length) % filters.length]!.id;
+    });
+  }
+  function created(id: string, folder: string) {
+    generation.current++;
+    setState((prev) => ({ ...prev, assignments: { ...prev.assignments, [id]: folder } }));
+  }
+  return {
+    state,
+    scope,
+    select,
+    change,
+    saving,
+    error,
+    loaded,
+    destinations,
+    filters,
+    step,
+    created,
+  };
 }
 
 export type FolderControls = ReturnType<typeof useFolders>;
@@ -60,6 +85,10 @@ export function FolderBar({ controls, focus }: { controls: FolderControls; focus
   const target = state.folders.find((f) => f.id === scope);
   const [editing, edit] = useState<"rename" | "create">();
   const [name, setName] = useState("");
+  const active = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    active.current?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+  }, [scope, editing]);
   function done() {
     edit(undefined);
     focus();
@@ -107,49 +136,66 @@ export function FolderBar({ controls, focus }: { controls: FolderControls; focus
     );
   return (
     <div className="folder-bar">
-      <select
-        aria-label="フォルダで絞り込む"
-        value={scope}
-        disabled={saving}
-        onChange={(event) => {
-          select(event.target.value);
-          focus();
-        }}
-      >
-        <option value="">すべて</option>
-        <option value="root">メモ</option>
-        {state.folders.map((folder) => (
-          <option key={folder.id} value={folder.id}>
-            {folder.name}
-          </option>
+      <div className="folder-filters" role="group" aria-label="フォルダで絞り込む">
+        {controls.filters.map(({ id, name }) => (
+          <button
+            type="button"
+            key={id}
+            ref={scope === id ? active : undefined}
+            aria-pressed={scope === id}
+            title={name}
+            disabled={saving}
+            onClick={() => {
+              select(id);
+              focus();
+            }}
+          >
+            {name}
+          </button>
         ))}
-      </select>
+      </div>
       <button
         type="button"
+        title="フォルダを新規作成"
+        aria-label="フォルダを新規作成"
         disabled={saving}
         onClick={() => {
           setName("");
           edit("create");
         }}
       >
-        ＋ フォルダ
+        <FolderIcon plus />
       </button>
       {target && (
         <>
           <button
             type="button"
             disabled={saving}
+            aria-label="名前変更"
+            title="名前変更"
             onClick={() => {
               setName(target.name);
               edit("rename");
             }}
           >
-            名前変更
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinejoin="round"
+            >
+              <path d="m2 14 1-4 8.5-8.5 3 3L6 13zM9.5 3.5l3 3" />
+            </svg>
           </button>
           <button
             type="button"
             disabled={saving}
             aria-label="フォルダを削除"
+            title="フォルダを削除"
             onClick={() => {
               if (
                 confirm(
@@ -159,10 +205,105 @@ export function FolderBar({ controls, focus }: { controls: FolderControls; focus
                 void change({ type: "delete", id: target.id, previous: target.name });
             }}
           >
-            削除
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M6.8 7v4M9.2 7v4" />
+            </svg>
           </button>
         </>
       )}
     </div>
+  );
+}
+
+export function FolderIcon({ plus = false }: { plus?: boolean }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path
+        d={
+          plus
+            ? "M14.5 9v3a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1H6l2 2h1"
+            : "M1.5 4a1 1 0 0 1 1-1H6l2 2h5.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z"
+        }
+      />
+      {plus && <path d="M13 2v5M10.5 4.5h5" />}
+    </svg>
+  );
+}
+
+export function NoteFolderMenu({
+  controls,
+  current,
+  move,
+  close,
+}: {
+  controls: FolderControls;
+  current: string;
+  move: (folder: string) => Promise<boolean>;
+  close: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal?.();
+    return () => element.close?.();
+  }, []);
+  return (
+    <dialog
+      className="note-folders"
+      ref={dialog}
+      aria-label="フォルダを変更"
+      onCancel={close}
+      onClick={(event) => {
+        if (event.target === dialog.current) close();
+      }}
+    >
+      <div>
+        <header>
+          フォルダを変更
+          <button type="button" aria-label="閉じる" onClick={close}>
+            ×
+          </button>
+        </header>
+        {controls.loaded
+          ? controls.destinations.map(({ id, name }) => (
+              <button
+                key={id}
+                type="button"
+                disabled={controls.saving}
+                aria-pressed={current === id}
+                title={name}
+                onClick={async () => {
+                  if (id === current || (await move(id))) close();
+                }}
+              >
+                <FolderIcon />
+                <span>{name}</span>
+                {current === id && <span aria-hidden="true">✓</span>}
+              </button>
+            ))
+          : !controls.error && <small>読み込み中…</small>}
+        {controls.error && <p role="alert">{controls.error}</p>}
+      </div>
+    </dialog>
   );
 }

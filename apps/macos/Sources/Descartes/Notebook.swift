@@ -93,6 +93,7 @@ import SwiftUI
   let folders: FolderLibrary
   @Published var searchBodies = false
   @Published var folderScope = ""
+  @Published var choosingFolder = false
   @Published private(set) var newFolder: String?
   private let store: (String, Document?, String?) async throws -> Document
   private let lister: Lister
@@ -235,6 +236,7 @@ import SwiftUI
     revalidating = false
     dirtySince = nil
     paused = false
+    choosingFolder = false
     base = document
     newFolder = nil
     suppressDraftPersistence = true
@@ -252,6 +254,29 @@ import SwiftUI
       open(id)
     }
   }
+  var noteFolder: String {
+    if let base { return folders.state.location(base.id) }
+    return newFolder ?? "root"
+  }
+
+  func moveNote(to folder: String) {
+    guard !busy, !folders.saving, !saving || base != nil else { return }
+    guard folder != noteFolder else {
+      choosingFolder = false
+      return
+    }
+    if let base {
+      folders.change(
+        FolderChange(
+          type: "move", id: base.id.uuidString.lowercased(), previous: noteFolder, folder: folder),
+        for: self)
+    } else {
+      newFolder = folder == "root" ? nil : folder
+      persistCurrentDraft()
+      choosingFolder = false
+    }
+  }
+
   func reconcileFolders(_ state: FolderState) {
     if folderScope != "root" && !folderScope.isEmpty && !state.folders.contains(where: { $0.id == folderScope }) {
       folderScope = ""

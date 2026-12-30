@@ -117,11 +117,13 @@ final class PickerTests: XCTestCase {
     }
     var query = ""
     var moves: [Int] = []
+    var folderMoves: [Int] = []
     var opens = 0
     var cancels = 0
     let input = SearchInput(
       query: Binding(get: { query }, set: { query = $0 }),
-      move: { moves.append($0) }, open: { opens += 1 }, cancel: { cancels += 1 })
+      move: { moves.append($0) }, moveFolder: { folderMoves.append($0) },
+      open: { opens += 1 }, cancel: { cancels += 1 })
     let coordinator = input.makeCoordinator()
     field.delegate = coordinator
     XCTAssertEqual(field.accessibilityLabel(), "タイトルで検索")
@@ -139,7 +141,9 @@ final class PickerTests: XCTestCase {
     XCTAssertTrue(editor.hasMarkedText())
     assertSeparated(
       field.convert(editor.visibleRect, from: editor), cell: cell, bounds: field.bounds)
-    for command in commands {
+    let left = #selector(NSResponder.moveLeft(_:))
+    let right = #selector(NSResponder.moveRight(_:))
+    for command in commands + [left, right] {
       XCTAssertFalse(coordinator.control(field, textView: editor, doCommandBy: command))
     }
     XCTAssertTrue(moves.isEmpty)
@@ -159,6 +163,16 @@ final class PickerTests: XCTestCase {
     editor.insertText(
       "日本語", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
     XCTAssertEqual(query, "日本語")
+    editor.setSelectedRange(NSRange(location: 1, length: 0))
+    XCTAssertFalse(coordinator.control(field, textView: editor, doCommandBy: left))
+    XCTAssertFalse(coordinator.control(field, textView: editor, doCommandBy: right))
+    editor.selectAll(nil)
+    XCTAssertFalse(coordinator.control(field, textView: editor, doCommandBy: left))
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    XCTAssertTrue(coordinator.control(field, textView: editor, doCommandBy: left))
+    editor.setSelectedRange(NSRange(location: 3, length: 0))
+    XCTAssertTrue(coordinator.control(field, textView: editor, doCommandBy: right))
+    XCTAssertEqual(folderMoves, [-1, 1])
     let clear = try XCTUnwrap(cell.cancelButtonCell)
     XCTAssertNotNil(clear.image)
     XCTAssertNotNil(clear.action)
@@ -166,6 +180,15 @@ final class PickerTests: XCTestCase {
     XCTAssertEqual(field.stringValue, "")
     XCTAssertEqual(editor.string, "")
     XCTAssertEqual(query, "")
+    for (code, key) in [(124, NSRightArrowFunctionKey), (123, NSLeftArrowFunctionKey)] {
+      let character = String(UnicodeScalar(key)!)
+      let event = try XCTUnwrap(NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: character,
+        charactersIgnoringModifiers: character, isARepeat: false, keyCode: UInt16(code)))
+      editor.keyDown(with: event)
+    }
+    XCTAssertEqual(folderMoves, [-1, 1, 1, -1])
   }
 
   @MainActor func testPickerFilterPlacesPinnedNotesAheadOfUnpinnedMatches() {

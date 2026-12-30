@@ -12,7 +12,16 @@ import XCTest
     while book.folders.saving { try await Task.sleep(for: .milliseconds(10)) }
     let folder = try XCTUnwrap(book.folders.state.folders.first { $0.name == name })
     XCTAssertEqual(book.folderScope, folder.id)
+    let picker = PickerSheet(book: book)
+    picker.stepFolder(1)
+    XCTAssertEqual(book.folderScope, "")
+    picker.stepFolder(-1)
+    XCTAssertEqual(book.folderScope, folder.id)
     book.new()
+    book.moveNote(to: "root")
+    XCTAssertNil(book.newFolder)
+    XCTAssertEqual(book.folderScope, folder.id)
+    book.moveNote(to: folder.id)
     book.folderScope = "root"
     let marker = UUID().uuidString
     book.text = "# 原稿\n\n\(marker)"
@@ -24,9 +33,14 @@ import XCTest
     XCTAssertEqual(hits.map(\.id), [doc.id])
     let excluded = try await api.search(marker, scope: "root")
     XCTAssertTrue(excluded.isEmpty)
-    let updated = try await api.folders(
-      FolderChange(
-        type: "move", id: doc.id.uuidString.lowercased(), previous: folder.id, folder: "root"))
+    book.folderScope = folder.id
+    book.choosingFolder = true
+    book.moveNote(to: "root")
+    while book.folders.saving { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertFalse(book.choosingFolder)
+    XCTAssertEqual(book.folderScope, folder.id)
+    XCTAssertEqual(book.noteFolder, "root")
+    let updated = try await api.folders()
     XCTAssertEqual(updated.location(doc.id), "root")
     _ = try await api.folders(FolderChange(type: "delete", id: folder.id, previous: name))
     let same = try await api.get(doc.id)

@@ -1569,28 +1569,46 @@ test("create a folder from the picker, save there with Command-N and move the sa
   );
   await mount(createElement(App, { api, initialId: null }));
   await click("ノート一覧");
-  await click("＋ フォルダ");
+  await click("フォルダを新規作成");
   await input(host.querySelector<HTMLInputElement>('[aria-label="フォルダ名"]')!, "ブログ");
   await click("作成");
   const folder = (await api.folders()).folders[0]!.id;
-  const scope = () => host.querySelector<HTMLSelectElement>('[aria-label="フォルダで絞り込む"]')!;
-  assert.equal(scope().value, folder);
-  await key(scope(), { key: "n", metaKey: true });
+  const scope = () => host.querySelector('.folder-filters [aria-pressed="true"]')?.textContent;
+  assert.equal(scope(), "ブログ");
+  const field = host.querySelector<HTMLInputElement>('.palette input[type="search"]')!;
+  await input(field, "原稿");
+  field.setSelectionRange(1, 1);
+  for (const direction of ["ArrowLeft", "ArrowRight"]) {
+    assert.equal((await key(field, { key: direction })).defaultPrevented, false);
+  }
+  field.setSelectionRange(0, 2);
+  await key(field, { key: "ArrowLeft" });
+  field.setSelectionRange(0, 0);
+  await key(field, { key: "ArrowLeft", isComposing: true });
+  await key(field, { key: "ArrowLeft", shiftKey: true });
+  assert.equal(scope(), "ブログ");
+  await key(field, { key: "ArrowLeft" });
+  assert.equal(scope(), "メモ");
+  field.setSelectionRange(2, 2);
+  await key(field, { key: "ArrowRight" });
+  assert.equal(scope(), "ブログ");
+  assert.equal(field.value, "原稿");
+  await key(field, { key: "n", metaKey: true });
   await inputDocument("# テスト原稿\n\n本文");
   await saveNow();
   const note = (await api.list())[0]!;
   assert.equal((await api.folders()).assignments[note.id], folder);
-  await click("ノート一覧");
-  const move = host.querySelector<HTMLSelectElement>('[aria-label="テスト原稿 の移動先"]')!;
-  await act(async () => {
-    move.value = "root";
-    move.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  await click("フォルダを変更");
+  assert.equal(
+    host.querySelector('.note-folders [aria-pressed="true"]')?.getAttribute("title"),
+    "ブログ",
+  );
+  await click("メモ");
   assert.equal((await api.folders()).assignments[note.id], undefined);
-  assert.equal(host.querySelectorAll(".folder-row").length, 0);
-  await act(async () => {
-    scope().value = "root";
-    scope().dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  assert.equal(host.querySelectorAll(".folder-row").length, 1);
+  await click("ノート一覧");
+  assert.equal(scope(), "ブログ");
+  assert.equal(host.querySelectorAll(".palette-list button").length, 0);
+  await click("メモ");
+  assert.equal(host.querySelectorAll(".palette-list button").length, 1);
+  assert.equal(host.querySelectorAll(".palette select").length, 0);
 });

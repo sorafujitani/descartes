@@ -31,10 +31,8 @@ const PaletteRow = memo(function PaletteRow({
   current,
   onHover,
   onChoose,
-  folders,
 }: {
   doc: Row;
-  folders: FolderControls | undefined;
   index: number;
   active: boolean;
   current: boolean;
@@ -42,7 +40,7 @@ const PaletteRow = memo(function PaletteRow({
   onChoose: (id: string) => void;
 }) {
   return (
-    <li className="folder-row">
+    <li>
       <button
         type="button"
         data-index={index}
@@ -73,28 +71,6 @@ const PaletteRow = memo(function PaletteRow({
         </span>
         {doc.snippet && <small className="search-snippet">{doc.snippet}</small>}
       </button>
-      {!!folders?.state.folders.length && (
-        <select
-          aria-label={doc.title + " の移動先"}
-          value={folders.state.assignments[doc.id] ?? "root"}
-          disabled={folders.saving}
-          onChange={(event) =>
-            void folders.change({
-              type: "move",
-              id: doc.id,
-              folder: event.target.value,
-              previous: folders.state.assignments[doc.id] ?? "root",
-            })
-          }
-        >
-          <option value="root">メモ</option>
-          {folders.state.folders.map((f) => (
-            <option key={f.id} value={f.id}>
-              {f.name}
-            </option>
-          ))}
-        </select>
-      )}
     </li>
   );
 });
@@ -319,7 +295,21 @@ function PaletteSearch({
           onKeyDown={(event) => {
             // Keys that commit IME input are not commands; Safari reports them only as keyCode 229.
             if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            const input = event.currentTarget;
+            const left = event.key === "ArrowLeft";
+            if (
+              folders &&
+              (left || event.key === "ArrowRight") &&
+              !event.metaKey &&
+              !event.ctrlKey &&
+              !event.altKey &&
+              !event.shiftKey &&
+              input.selectionStart === input.selectionEnd &&
+              input.selectionStart === (left ? 0 : input.value.length)
+            ) {
+              event.preventDefault();
+              folders.step(left ? -1 : 1);
+            } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const step = event.key === "ArrowDown" ? 1 : -1;
               setActive((value) => Math.max(0, Math.min(rows.length - 1, value + step)));
@@ -367,7 +357,6 @@ function PaletteSearch({
                   <PaletteRow
                     key={doc.id}
                     doc={doc}
-                    folders={folders}
                     index={index}
                     active={index === active}
                     current={currentId === doc.id}
@@ -398,8 +387,8 @@ function PaletteSearch({
           ＋ 新規ノート <kbd>⌘N</kbd>
         </button>
         <small id="palette-keys">
-          ↑↓ で選択 · Return で開く · Tab で{fullText ? "タイトルだけ検索" : "本文も検索"} · Esc
-          で閉じる
+          {folders && "←→ フォルダ · "}↑↓ 選択 · ↵ 開く · Tab で
+          {fullText ? "タイトルだけ検索" : "本文も検索"} · Esc 閉じる
         </small>
       </div>
     </>

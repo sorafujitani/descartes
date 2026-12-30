@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ApiError, attachTimeout, messageOf, type client, type Document } from "@descartes/shared";
+import type { FolderControls } from "./Folders";
 import type { NoteViewHandle } from "./NoteView";
 import { forgetNote, recentNotes, rememberNote } from "./recentNotes";
 import { useAutosave, blank, type NoteSnapshot } from "./useAutosave";
@@ -48,9 +49,10 @@ function fetched(doc: Promise<Document>, id: string, signal?: AbortSignal) {
 /** Owns the open note, from local recovery through server verification and saves. */
 export function useNoteSession(
   api: ReturnType<typeof client>,
-  requestedId?: string | null,
-  folders?: import("@descartes/shared").Folders,
+  requestedId: string | null | undefined,
+  controls: FolderControls,
 ) {
+  const folders = controls.loaded ? controls.state : undefined;
   const [initialId] = useState(() =>
     requestedId !== undefined ? requestedId : (defaultId ?? recentNotes()[0] ?? null),
   );
@@ -106,7 +108,11 @@ export function useNoteSession(
     uploading,
     latest,
     operation,
-    setCurrent: (base) => publish({ ...latest.current, base }),
+    setCurrent: (base) => {
+      const draft = latest.current;
+      if (!draft.base && draft.folder) controls.created(base.id, draft.folder);
+      publish({ ...draft, base, folder: undefined });
+    },
     setError,
     onSaved: (doc, markdown, savedDraftKey) => {
       forget(doc.id);
@@ -116,6 +122,18 @@ export function useNoteSession(
     },
     verifying: () => verified.current,
   });
+  const noteFolder = (current ? folders?.assignments[current.id] : note.folder) ?? "root";
+  async function moveNote(folder: string) {
+    // A first save can turn this draft into a stored note while the menu is open.
+    if (!current) await waitForSave();
+    const draft = latest.current;
+    if (draft.session !== noteSession || operation.current) return false;
+    if (draft.base)
+      return controls.change({ type: "move", id: draft.base.id, folder, previous: noteFolder });
+    publish({ ...draft, folder: folder === "root" ? undefined : folder });
+    return true;
+  }
+
   /** Blocking operations (loading, switching). Saves and uploads run separately and never block typing. */
   const run = useCallback(async (fn: () => Promise<void>) => {
     if (operation.current) return false;
@@ -430,7 +448,8 @@ export function useNoteSession(
     deleteNote,
     uploadImage,
     currentPinned,
-    newFolder: note.folder,
+    noteFolder,
+    moveNote,
     palette: {
       api,
       docs,
