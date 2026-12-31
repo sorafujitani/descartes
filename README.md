@@ -18,7 +18,9 @@ Descartes is a personal Markdown notebook for the web, mobile, and macOS. It sav
 
 Open the note switcher with **⌘P** or the note title. Use the folder-plus button to create a folder. Select a folder to search within it, or **すべて** to search across folders. Use **← / →** in an empty search field or at the corresponding edge of the query to cycle through folders, and **↑ / ↓** to select notes. Enable **本文も検索** to include the note body. A new note (**⌘N**) uses the folder selected when it was created. To move the open note, choose **フォルダを変更** from the top-right **⌘** menu on Mac or the folder button on the web.
 
-Folders have one level. Select a custom folder to rename or delete it. Deleting a folder returns its notes to **メモ**, the default location for unfiled notes. Folder names and assignments live in `docs/folders.json` in the private notebook repository. Moving a note keeps its ID, Markdown, image links and pins unchanged. Folders organize notes and have no effect on who can read them.
+Folders have one level. Select a folder to delete it or a custom folder to rename it. Deleting a folder keeps its notes in **すべて** and leaves them unfiled. **メモ** shows all unfiled notes. If you delete **メモ**, use **フォルダなし** to remove a note from a folder. Create a folder named **メモ** to restore the filter.
+
+Folder settings and assignments live in `docs/folders.json` in the private notebook repository. Moving a note keeps its ID, Markdown, image links and pins unchanged. Folders organize notes and have no effect on who can read them.
 
 ## Quick start
 

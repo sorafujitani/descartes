@@ -278,7 +278,7 @@ import SwiftUI
   }
 
   func reconcileFolders(_ state: FolderState) {
-    if folderScope != "root" && !folderScope.isEmpty && !state.folders.contains(where: { $0.id == folderScope }) {
+    if !folderScope.isEmpty && !state.visibleFolders.contains(where: { $0.id == folderScope }) {
       folderScope = ""
     }
     if let newFolder, !state.folders.contains(where: { $0.id == newFolder }) {

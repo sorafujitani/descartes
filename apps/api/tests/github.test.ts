@@ -796,8 +796,11 @@ test("folder membership persists across eviction, filters before the search limi
   const id = idOf(64);
   const original = docs.get(id);
   await store.changeFolder({ type: "move", id, folder, previous: "root" });
+  await store.changeFolder({ type: "delete", id: "root", previous: "メモ" });
   const again = fresh();
-  assert.equal((await again.folders()).assignments[id], folder);
+  const reloaded = await again.folders();
+  assert.equal(reloaded.memoHidden, true);
+  assert.equal(reloaded.assignments[id], folder);
   assert.deepEqual(
     (await again.search("performance", 0, folder)).items.map((item) => item.id),
     [id],
@@ -814,6 +817,8 @@ test("folder membership persists across eviction, filters before the search limi
     status: 409,
   });
   await again.changeFolder({ type: "delete", id: folder, previous: "記事" });
+  assert.deepEqual(await store.folders(), { folders: [], assignments: {}, memoHidden: true });
+  await store.changeFolder({ type: "create", name: "メモ" });
   assert.deepEqual(await store.folders(), { folders: [], assignments: {} });
   assert.deepEqual(docs.get(id), original);
   await assert.rejects(again.save(idOf(80), "# Missing", undefined, folder), { status: 409 });

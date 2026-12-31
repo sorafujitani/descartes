@@ -3,6 +3,19 @@ import XCTest
 @testable import Descartes
 
 @MainActor final class FolderTests: XCTestCase {
+  func testMemoIsVisibleInLegacyNotebooksAndClearsStaleScopeWhenDeleted() throws {
+    let legacy = Data(#"{"folders":[],"assignments":{}}"#.utf8)
+    var state = try JSONDecoder().decode(FolderState.self, from: legacy)
+    XCTAssertEqual(state.visibleFolders, [.memo])
+    let book = Notebook(demo: true)
+    book.folderScope = "root"
+    state.memoHidden = true
+    book.reconcileFolders(state)
+    XCTAssertEqual(book.folderScope, "")
+    XCTAssertTrue(state.visibleFolders.isEmpty)
+    XCTAssertEqual(state.destinations, [Folder(id: "root", name: "フォルダなし")])
+  }
+
   func testWorkerFolderSelectionAndSearch() async throws {
     try XCTSkipUnless(ProcessInfo.processInfo.environment["DESCARTES_TEST_DEMO"] == "1")
     let api = try API(demo: true)
@@ -42,6 +55,18 @@ import XCTest
     XCTAssertEqual(book.noteFolder, "root")
     let updated = try await api.folders()
     XCTAssertEqual(updated.location(doc.id), "root")
+    book.folderScope = "root"
+    book.folders.change(FolderChange(type: "delete", id: "root", previous: "メモ"), for: book)
+    while book.folders.saving { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(book.folderScope, "")
+    await book.folders.refresh()
+    XCTAssertFalse(book.folders.filters.contains(.memo))
+    picker.stepFolder(1)
+    XCTAssertNotEqual(book.folderScope, "root")
+    book.folders.change(FolderChange(type: "create", name: "メモ"), for: book)
+    while book.folders.saving { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(book.folderScope, "root")
+    XCTAssertEqual(book.folders.state.folders, state.folders)
     _ = try await api.folders(FolderChange(type: "delete", id: folder.id, previous: name))
     let same = try await api.get(doc.id)
     XCTAssertEqual(same.sha, doc.sha)

@@ -1,7 +1,13 @@
 import { rankResults } from "./search.ts";
 
 export type Folder = { id: string; name: string };
-export type Folders = { folders: Folder[]; assignments: Record<string, string> };
+export const memoFolder = { id: "root", name: "メモ" } as const;
+export type Folders = {
+  folders: Folder[];
+  assignments: Record<string, string>;
+  // Older notebooks show メモ for notes without a folder assignment.
+  memoHidden?: boolean;
+};
 export type FolderChange =
   | { type: "create"; name: string }
   | { type: "rename"; id: string; name: string; previous: string }

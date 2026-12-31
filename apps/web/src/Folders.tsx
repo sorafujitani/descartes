@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { emptyFolders, messageOf, type client, type FolderChange } from "@descartes/shared";
+import {
+  emptyFolders,
+  memoFolder,
+  messageOf,
+  type client,
+  type FolderChange,
+  type Folders,
+} from "@descartes/shared";
+
+const all = { id: "", name: "すべて" };
+function folderFilters(state: Folders) {
+  return state.memoHidden ? [all, ...state.folders] : [all, memoFolder, ...state.folders];
+}
 
 export function useFolders(api: ReturnType<typeof client>, open: boolean) {
   const [state, setState] = useState(emptyFolders);
@@ -9,6 +21,15 @@ export function useFolders(api: ReturnType<typeof client>, open: boolean) {
   const [saving, setSaving] = useState(false);
   const generation = useRef(0);
   const writing = useRef(false);
+  function sync(next: Folders, createdName?: string) {
+    const options = folderFilters(next);
+    setLoaded(true);
+    setState(next);
+    select((current) => {
+      if (createdName) return options.find((f) => f.name === createdName)?.id ?? "";
+      return options.some((f) => f.id === current) ? current : "";
+    });
+  }
   useEffect(() => {
     if (!open || writing.current) return;
     const token = ++generation.current;
@@ -19,11 +40,7 @@ export function useFolders(api: ReturnType<typeof client>, open: boolean) {
         if (token !== generation.current) return;
         if (!Array.isArray(next?.folders) || !next.assignments)
           throw new Error("フォルダを読み込めませんでした。");
-        setLoaded(true);
-        setState(next);
-        select((current) =>
-          current === "root" || next.folders.some((f) => f.id === current) ? current : "",
-        );
+        sync(next);
       })
       .catch((reason) => {
         if (token === generation.current) setError(messageOf(reason));
@@ -37,10 +54,7 @@ export function useFolders(api: ReturnType<typeof client>, open: boolean) {
     setError("");
     try {
       const next = await api.changeFolder(action);
-      setLoaded(true);
-      setState(next);
-      if (action.type === "create") select(next.folders.at(-1)!.id);
-      if (action.type === "delete") select("");
+      sync(next, action.type === "create" ? action.name.trim() : undefined);
       return true;
     } catch (reason) {
       setError(messageOf(reason));
@@ -50,8 +64,11 @@ export function useFolders(api: ReturnType<typeof client>, open: boolean) {
       setSaving(false);
     }
   }
-  const destinations = [{ id: "root", name: "メモ" }, ...state.folders];
-  const filters = [{ id: "", name: "すべて" }, ...destinations];
+  const destinations = [
+    state.memoHidden ? { id: memoFolder.id, name: "フォルダなし" } : memoFolder,
+    ...state.folders,
+  ];
+  const filters = loaded ? folderFilters(state) : [all];
   function step(offset: number) {
     if (saving) return;
     select((current) => {
@@ -82,7 +99,11 @@ export type FolderControls = ReturnType<typeof useFolders>;
 
 export function FolderBar({ controls, focus }: { controls: FolderControls; focus: () => void }) {
   const { state, scope, select, change, saving } = controls;
-  const target = state.folders.find((f) => f.id === scope);
+  const target = scope ? controls.filters.find((f) => f.id === scope) : undefined;
+  const deleteMessage =
+    state.memoHidden || scope === memoFolder.id
+      ? "ノートは削除されず、「すべて」から開けます。"
+      : "中のノートはすべて「メモ」に戻ります。";
   const [editing, edit] = useState<"rename" | "create">();
   const [name, setName] = useState("");
   const active = useRef<HTMLButtonElement>(null);
@@ -166,60 +187,56 @@ export function FolderBar({ controls, focus }: { controls: FolderControls; focus
       >
         <FolderIcon plus />
       </button>
+      {target && target.id !== memoFolder.id && (
+        <button
+          type="button"
+          disabled={saving}
+          aria-label="名前変更"
+          title="名前変更"
+          onClick={() => {
+            setName(target.name);
+            edit("rename");
+          }}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          >
+            <path d="m2 14 1-4 8.5-8.5 3 3L6 13zM9.5 3.5l3 3" />
+          </svg>
+        </button>
+      )}
       {target && (
-        <>
-          <button
-            type="button"
-            disabled={saving}
-            aria-label="名前変更"
-            title="名前変更"
-            onClick={() => {
-              setName(target.name);
-              edit("rename");
-            }}
+        <button
+          type="button"
+          disabled={saving}
+          aria-label="フォルダを削除"
+          title="フォルダを削除"
+          onClick={() => {
+            if (confirm("「" + target.name + "」を削除しますか？ " + deleteMessage))
+              void change({ type: "delete", id: target.id, previous: target.name });
+          }}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.35"
+            strokeLinecap="round"
+            strokeLinejoin="round"
           >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              width="16"
-              height="16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeLinejoin="round"
-            >
-              <path d="m2 14 1-4 8.5-8.5 3 3L6 13zM9.5 3.5l3 3" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            aria-label="フォルダを削除"
-            title="フォルダを削除"
-            onClick={() => {
-              if (
-                confirm(
-                  "「" + target.name + "」を削除しますか？ 中のノートはすべて「メモ」に戻ります。",
-                )
-              )
-                void change({ type: "delete", id: target.id, previous: target.name });
-            }}
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              width="16"
-              height="16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M6.8 7v4M9.2 7v4" />
-            </svg>
-          </button>
-        </>
+            <path d="M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M6.8 7v4M9.2 7v4" />
+          </svg>
+        </button>
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import { uuid, type Folders, type FolderChange } from "@descartes/shared";
+import { memoFolder, uuid, type Folders, type FolderChange } from "@descartes/shared";
 import { fail } from "./repository.ts";
 
 const validId = new RegExp("^" + uuid + "$");
@@ -8,7 +8,7 @@ const isName = (name: unknown): name is string =>
   name.length > 0 &&
   name.length <= 80 &&
   name === name.trim() &&
-  !["すべて", "メモ"].includes(name) &&
+  !["すべて", memoFolder.name].includes(name) &&
   !/[/\\\p{Cc}]/u.test(name);
 const key = (name: string) => name.normalize("NFC").toLowerCase();
 
@@ -21,8 +21,13 @@ export function folderChange(raw: unknown): FolderChange {
   if (raw && typeof raw === "object" && "type" in raw) {
     const { type } = raw;
     const name = "name" in raw && typeof raw.name === "string" ? raw.name.trim() : "";
-    if (type === "create" && isName(name)) return { type, name };
-    if ("id" in raw && isId(raw.id) && "previous" in raw && typeof raw.previous === "string") {
+    if (type === "create" && (name === memoFolder.name || isName(name))) return { type, name };
+    if (
+      "id" in raw &&
+      (isId(raw.id) || (type === "delete" && raw.id === memoFolder.id)) &&
+      "previous" in raw &&
+      typeof raw.previous === "string"
+    ) {
       const { id, previous } = raw;
       if (type === "rename" && isName(name)) return { type, id, name, previous };
       if (type === "delete") return { type, id, previous };
@@ -34,7 +39,7 @@ export function folderChange(raw: unknown): FolderChange {
   }
   return fail(
     400,
-    "フォルダの指定を確認してください。名前は80文字以内で「すべて」「メモ」や区切り文字は使えません。",
+    "フォルダの指定を確認してください。名前は80文字以内で「すべて」や区切り文字は使えません。「メモ」は未分類のノート用です。",
   );
 }
 
@@ -49,6 +54,7 @@ export function parseFolders(text: string): Folders {
   }
   if (
     !Array.isArray(state?.folders) ||
+    (state.memoHidden !== undefined && typeof state.memoHidden !== "boolean") ||
     !state.assignments ||
     typeof state.assignments !== "object" ||
     Array.isArray(state.assignments)
@@ -70,6 +76,17 @@ export function parseFolders(text: string): Folders {
 export function applyFolderChange(state: Folders, change: FolderChange) {
   const { folders, assignments } = state;
   const conflict = () => fail(409, "フォルダが変更されました。一覧を開き直してください。");
+  // メモ is a view of unassigned notes. Removing or restoring it never moves a note.
+  if (change.type === "delete" && change.id === memoFolder.id) {
+    if (state.memoHidden || change.previous !== memoFolder.name) return conflict();
+    state.memoHidden = true;
+    return;
+  }
+  if (change.type === "create" && change.name === memoFolder.name) {
+    if (!state.memoHidden) fail(400, "「メモ」はすでにあります。");
+    delete state.memoHidden;
+    return;
+  }
   if (change.type === "move") {
     const { id, folder, previous } = change;
     if ((assignments[id] ?? "root") !== previous) return conflict();

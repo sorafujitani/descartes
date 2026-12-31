@@ -317,6 +317,43 @@ export const ListError: Story = {
   },
 };
 
+export const RemoveMemoFolder: Story = {
+  play: async ({ canvasElement, userEvent }) => {
+    const canvas = within(canvasElement);
+    const open = await canvas.findByRole("button", { name: "ノート一覧" });
+    await userEvent.click(open);
+    const view = within(await canvas.findByRole("dialog", { name: "ノート一覧" }));
+    const selected = (name: string) => view.getByRole("button", { name, pressed: true });
+    await userEvent.click(await view.findByRole("button", { name: "メモ" }));
+    await expect(view.queryByRole("button", { name: "名前変更" })).toBeNull();
+    const remove = view.getByRole("button", { name: "フォルダを削除" });
+    const confirm = spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      await userEvent.click(remove);
+      await expect(selected("メモ")).toBeVisible();
+      await userEvent.click(remove);
+      await waitFor(() => expect(selected("すべて")).toBeVisible());
+    } finally {
+      confirm.mockRestore();
+    }
+    await expect(view.queryByRole("button", { name: "メモ" })).toBeNull();
+    await expect(view.getByRole("button", { name: "読書ノート" })).toBeVisible();
+    await userEvent.click(view.getByRole("searchbox"));
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(canvas.getByRole("button", { name: "フォルダを変更" }));
+    const menu = within(await canvas.findByRole("dialog", { name: "フォルダを変更" }));
+    await userEvent.click(await menu.findByRole("button", { name: "フォルダなし", pressed: true }));
+    await userEvent.click(open);
+    await userEvent.click(await view.findByRole("searchbox"));
+    await userEvent.keyboard("{ArrowRight}");
+    await expect(selected("すべて")).toBeVisible();
+    await userEvent.click(view.getByRole("button", { name: "フォルダを新規作成" }));
+    await userEvent.type(view.getByRole("textbox", { name: "フォルダ名" }), "メモ{Enter}");
+    await waitFor(() => expect(selected("メモ")).toBeVisible());
+    await expect(view.getByRole("button", { name: "読書ノート" })).toBeVisible();
+  },
+};
+
 export const ManageFolders: Story = {
   play: async ({ canvasElement, userEvent }) => {
     const canvas = within(canvasElement);

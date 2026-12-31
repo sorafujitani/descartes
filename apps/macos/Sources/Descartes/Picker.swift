@@ -130,7 +130,7 @@ struct PickerSheet: View {
     selection = list[min(list.count - 1, max(0, index + offset))].id
   }
   func stepFolder(_ offset: Int) {
-    let filters = folders.state.filters
+    let filters = folders.filters
     guard !folders.saving, let index = filters.firstIndex(where: { $0.id == book.folderScope })
     else { return }
     book.folderScope = filters[(index + offset + filters.count) % filters.count].id

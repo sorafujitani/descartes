@@ -3,15 +3,20 @@ import SwiftUI
 struct Folder: Codable, Equatable, Identifiable {
   let id: String
   let name: String
+  static let memo = Folder(id: "root", name: "メモ")
 }
 
 struct FolderState: Codable, Equatable {
   var folders = [Folder]()
   var assignments = [String: String]()
+  var memoHidden: Bool?
 
-  var destinations: [Folder] { [Folder(id: "root", name: "メモ")] + folders }
+  var visibleFolders: [Folder] { memoHidden == true ? folders : [.memo] + folders }
 
-  var filters: [Folder] { [Folder(id: "", name: "すべて")] + destinations }
+  var destinations: [Folder] {
+    let unfiled = memoHidden == true ? Folder(id: Folder.memo.id, name: "フォルダなし") : .memo
+    return [unfiled] + folders
+  }
 
   func location(_ id: UUID) -> String { assignments[id.uuidString.lowercased()] ?? "root" }
   func includes(_ id: UUID, in scope: String) -> Bool {
@@ -32,6 +37,7 @@ struct FolderChange: Encodable {
   @Published private(set) var saving = false
   @Published private(set) var loaded = false
   @Published var error = ""
+  var filters: [Folder] { [Folder(id: "", name: "すべて")] + (loaded ? state.visibleFolders : []) }
   private let request: (FolderChange?) async throws -> FolderState
   private var version = 0
 
@@ -72,7 +78,9 @@ struct FolderChange: Encodable {
         loaded = true
         book.reconcileFolders(state)
         if action.type == "move" { book.choosingFolder = false }
-        if action.type == "create", let folder = state.folders.last {
+        if action.type == "create", let name = action.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+          let folder = state.visibleFolders.first(where: { $0.name == name })
+        {
           book.query = ""
           book.folderScope = folder.id
         }
@@ -88,7 +96,7 @@ struct FolderBar: View {
   @State private var name = ""
   @State private var deleting = false
   @FocusState private var naming: Bool
-  private var selected: Folder? { library.state.folders.first { $0.id == book.folderScope } }
+  private var selected: Folder? { library.state.visibleFolders.first { $0.id == book.folderScope } }
 
   var body: some View {
     HStack(spacing: 8) {
@@ -111,9 +119,11 @@ struct FolderBar: View {
         .help("フォルダを新規作成").accessibilityLabel("フォルダを新規作成")
         if let selected {
           Menu {
-            Button("名前変更…") {
-              name = selected.name
-              editing = FolderChange(type: "rename", id: selected.id, previous: selected.name)
+            if selected.id != Folder.memo.id {
+              Button("名前変更…") {
+                name = selected.name
+                editing = FolderChange(type: "rename", id: selected.id, previous: selected.name)
+              }
             }
             Button("フォルダを削除…", role: .destructive) { deleting = true }
           } label: {
@@ -128,7 +138,11 @@ struct FolderBar: View {
             }
             Button("キャンセル", role: .cancel) {}
           } message: {
-            Text("中のノートはすべて「メモ」に戻ります。")
+            if selected.id == Folder.memo.id || library.state.memoHidden == true {
+              Text("ノートは削除されず、「すべて」から開けます。")
+            } else {
+              Text("中のノートはすべて「メモ」に戻ります。")
+            }
           }
         }
       }
@@ -140,7 +154,7 @@ struct FolderBar: View {
       await library.refresh()
       reconcileScope()
     }
-    .onChange(of: library.state.folders) { _, _ in reconcileScope() }
+    .onChange(of: library.filters) { _, _ in reconcileScope() }
     if !library.error.isEmpty {
       Text(library.error).foregroundStyle(.red).font(.caption)
     }
@@ -150,7 +164,7 @@ struct FolderBar: View {
     ScrollViewReader { proxy in
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 14) {
-          ForEach(library.state.filters) { folder in
+          ForEach(library.filters) { folder in
             let active = folder.id == book.folderScope
             Button {
               book.folderScope = folder.id

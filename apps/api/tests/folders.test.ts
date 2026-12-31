@@ -5,6 +5,37 @@ import { memoryStore } from "../dev/demo.ts";
 import { parseFolders } from "../src/folders.ts";
 import { route } from "./support.ts";
 
+test("deleting メモ removes only the filter and creating it again restores unfiled notes", async () => {
+  const store = memoryStore();
+  const api = client("https://app.test", {}, async (input, init) =>
+    route(new Request(input, init), store),
+  );
+  const doc = await api.save("# 記録\n\n本文");
+  const remove = { type: "delete", id: "root", previous: "メモ" } as const;
+  await assert.rejects(api.changeFolder({ ...remove, previous: "other" }), { status: 409 });
+  await assert.rejects(api.changeFolder({ ...remove, id: "" }), { status: 400 });
+  await assert.rejects(api.changeFolder({ ...remove, type: "rename", name: "other" }), {
+    status: 400,
+  });
+  const deleted = await api.changeFolder(remove);
+  assert.equal(deleted.memoHidden, true);
+  await assert.rejects(api.changeFolder(remove), { status: 409 });
+  assert.deepEqual(
+    (await api.search("本文")).items.map((item) => item.id),
+    [doc.id],
+  );
+  assert.equal((await api.get(doc.id)).sha, doc.sha);
+  const restored = await api.changeFolder({ type: "create", name: " メモ " });
+  assert.deepEqual(restored, { folders: [], assignments: {} });
+  assert.deepEqual(
+    (await api.search("本文", undefined, undefined, "root")).items.map((item) => item.id),
+    [doc.id],
+  );
+  assert.throws(() => parseFolders(JSON.stringify({ ...deleted, memoHidden: "false" })), {
+    status: 502,
+  });
+});
+
 test("folder routes require a write header and validate names, destinations and stored assignments", async () => {
   const store = memoryStore();
   const url = "https://app.test";
